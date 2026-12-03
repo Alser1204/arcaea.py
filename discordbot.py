@@ -28,6 +28,10 @@ import traceback
 from playlist_storage import list_playlists
 from matching import find_one
 
+import logging
+
+logging.getLogger("discord.voice_client").setLevel(logging.DEBUG)
+
 # Opusライブラリの読み込み
 try:
     discord.opus.load_opus("libopus.so.0")
