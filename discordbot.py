@@ -3743,41 +3743,29 @@ async def mtest(ctx):
 
     import shutil
     from importlib.metadata import version, PackageNotFoundError
-
-    print("ffmpeg:", shutil.which("ffmpeg"))
-    print("opus loaded:", discord.opus.is_loaded())
-    print("discord.py:", discord.__version__)
+    
+    info = [
+        f"ffmpeg: `{shutil.which('ffmpeg')}`",
+        f"opus loaded: `{discord.opus.is_loaded()}`",
+        f"discord.py: `{discord.__version__}`",
+    ]
+    
     for pkg in ("PyNaCl", "davey"):
         try:
-            print(pkg, version(pkg))
+            info.append(f"{pkg}: `{version(pkg)}`")
         except PackageNotFoundError:
-            print(pkg, "未インストール")
+            info.append(f"{pkg}: `未インストール`")
+    
+    await ctx.send("**音声環境の診断結果**\n" + "\n".join(info))
 
     source = discord.FFmpegPCMAudio(
         "sine=frequency=440:duration=3",
         before_options="-f lavfi"
     )
-    def after(error):
-        print("mtest終了:", repr(error))
+    vc.play(source, after=lambda e: print("mtest終了:", e))
+    await ctx.send("🔊 テスト音を再生します（3秒）")
     
-    vc.play(source, after=after)
-    
-    await ctx.send(
-        f"🔊 テスト音を再生します（3秒）\n"
-        f"接続状態: {vc.is_connected()}\n"
-        f"再生状態: {vc.is_playing()}"
-    )
-    
-    await asyncio.sleep(1)
-    
-    await ctx.send(
-        f"1秒後の再生状態: {vc.is_playing()}"
-    )
-    
-    await asyncio.sleep(4)    
-    
-    if vc.is_connected():
-        await vc.disconnect()
+    await asyncio.sleep(5)
 
 if __name__ == "__main__":
     start_web_server()
