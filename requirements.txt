@@ -5,6 +5,7 @@ matplotlib
 mecab-python3
 jaconv
 PyNaCl
+davey
 aiohttp
 boto3
 Flask
