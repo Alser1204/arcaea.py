@@ -3540,8 +3540,14 @@ async def mplay(ctx, *, track_name: str):
         elif voice_client.channel != channel:
             await voice_client.move_to(channel)
 
-    except Exception:
-        await ctx.send("ボイスチャンネルへの接続に失敗しました。")
+    except Exception as e:
+        print("ボイスチャンネル接続エラー:")
+        traceback.print_exc()
+    
+        await ctx.send(
+            f"ボイスチャンネルへの接続に失敗しました。\n"
+            f"エラー: `{type(e).__name__}: {e}`"
+        )
         return
 
     # 一時ファイルを作成してR2からダウンロード
