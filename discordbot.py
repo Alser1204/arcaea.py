@@ -3501,114 +3501,227 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
-@bot.command(name="mplay")
-async def mplay(ctx, *, track_name: str):
-    """登録済みの音声を再生する"""
+class MusicState:
+    def __init__(self):
+        self.running = False
+        self.loop = False
+        self.stop = False
 
-    # コマンド実行者がボイスチャンネルにいるか確認
+
+_music_states = {}
+
+
+def get_music_state(guild_id):
+    return _music_states.setdefault(guild_id, MusicState())
+
+
+async def resolve_target(ctx, query):
+    """曲/プレイリストを部分一致込みで1つに特定する。特定できなければ案内を送って None"""
+
+    tracks, playlists = await asyncio.gather(
+        asyncio.to_thread(list_audio),
+        asyncio.to_thread(list_playlists),
+    )
+
+    items = [("track", t) for t in tracks] + [("playlist", p) for p in playlists]
+    hit, cands = find_one(query, items, lambda x: x[1]["name"])
+
+    if hit is None:
+        if not cands:
+            await ctx.send(f"「{query}」に一致する曲・プレイリストはありません。")
+        else:
+            lines = [
+                f"・{'🎵' if kind == 'track' else '📃'} {obj['name']}"
+                for kind, obj in cands[:10]
+            ]
+            await ctx.send(
+                "候補が複数あります。もう少し具体的に指定してください。\n"
+                + "\n".join(lines)
+            )
+        return None
+
+    kind, obj = hit
+
+    if kind == "track":
+        return obj["name"], [obj], "track"
+
+    by_id = {t["id"]: t for t in tracks}
+    seq = [by_id[i] for i in obj["track_ids"] if i in by_id]
+
+    if not seq:
+        await ctx.send(
+            f"プレイリスト「{obj['name']}」に再生可能な曲がありません（期限切れの可能性）。"
+        )
+        return None
+
+    return obj["name"], seq, "playlist"
+
+
+async def play_file(voice_client, path):
+    """1ファイルを再生し、終わる（または停止される）まで待つ"""
+
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def after(error):
+        loop.call_soon_threadsafe(
+            lambda: done.done() or done.set_result(error)
+        )
+
+    voice_client.play(discord.FFmpegPCMAudio(path), after=after)
+
+    error = await done
+    if error:
+        print(f"音声再生エラー: {error}")
+
+
+async def run_player(ctx, state, voice_client, tracks, loop_enabled):
+    cache = {}  # track id -> 一時ファイル（ループ時の再ダウンロードを避ける）
+    state.running = True
+    state.stop = False
+    state.loop = loop_enabled
+
+    try:
+        while True:
+            played = 0
+
+            for track in tracks:
+                if state.stop or not voice_client.is_connected():
+                    return
+
+                path = cache.get(track["id"])
+
+                if path is None:
+                    suffix = Path(track["filename"]).suffix or ".mp3"
+                    fd, path = tempfile.mkstemp(suffix=suffix)
+                    os.close(fd)
+                    cache[track["id"]] = path  # 失敗時も finally で削除される
+
+                    try:
+                        await asyncio.to_thread(download_audio, track["id"], path)
+                    except Exception:
+                        print("ダウンロード失敗:", traceback.format_exc())
+                        await ctx.send(f"「{track['name']}」を取得できないためスキップします。")
+                        cache.pop(track["id"], None)
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                        continue
+
+                await play_file(voice_client, path)
+                played += 1
+
+            # 1曲も再生できなかった周回があればループを打ち切る（無限ループ防止）
+            if not state.loop or state.stop or played == 0:
+                return
+
+    except Exception:
+        print("再生処理エラー:", traceback.format_exc())
+        await ctx.send("音声の再生に失敗しました。")
+
+    finally:
+        for p in cache.values():
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+        state.running = False
+        state.loop = False
+
+        try:
+            if voice_client.is_connected():
+                await voice_client.disconnect()
+        except Exception as e:
+            print(f"切断処理エラー: {e}")
+
+
+async def start_playback(ctx, query, loop_enabled):
     if not ctx.author.voice or not ctx.author.voice.channel:
         await ctx.send("先にボイスチャンネルに参加してください。")
         return
 
-    # 曲名から登録済み音声を検索
-    tracks = await asyncio.to_thread(list_audio)
+    state = get_music_state(ctx.guild.id)
 
-    track = next(
-        (
-            t for t in tracks
-            if t["name"].casefold() == track_name.casefold()
-        ),
-        None
-    )
-
-    if track is None:
-        await ctx.send(f"「{track_name}」は登録されていません。")
+    if state.running:
+        await ctx.send("再生中です。`!mstop` で停止してからやり直してください。")
         return
 
+    target = await resolve_target(ctx, query)
+    if target is None:
+        return
+
+    name, tracks, kind = target
+
+    # ボイスチャンネルに接続
     channel = ctx.author.voice.channel
     voice_client = ctx.guild.voice_client
 
-    # すでに別の曲を再生している場合
-    if voice_client and voice_client.is_playing():
-        await ctx.send("現在、別の音声を再生中です。")
-        return
-
-    # ボイスチャンネルに接続
     try:
         if voice_client is None:
             voice_client = await channel.connect()
         elif voice_client.channel != channel:
             await voice_client.move_to(channel)
-
     except Exception as e:
         print("ボイスチャンネル接続エラー:")
         traceback.print_exc()
-    
         await ctx.send(
             f"ボイスチャンネルへの接続に失敗しました。\n"
             f"エラー: `{type(e).__name__}: {e}`"
         )
         return
 
-    # 一時ファイルを作成してR2からダウンロード
-    suffix = Path(track["filename"]).suffix or ".mp3"
+    label = "プレイリスト" if kind == "playlist" else "曲"
+    mark = "🔁 " if loop_enabled else "🎵 "
+    await ctx.send(f"{mark}{label}「{name}」を再生します。")
 
-    temp_file = tempfile.NamedTemporaryFile(
-        suffix=suffix,
-        delete=False
-    )
-    temp_path = temp_file.name
-    temp_file.close()
+    await run_player(ctx, state, voice_client, tracks, loop_enabled)
 
-    try:
-        await asyncio.to_thread(
-            download_audio,
-            track["id"],
-            temp_path
+
+@bot.command(name="mplay")
+async def mplay(ctx, *, query: str):
+    """曲またはプレイリストを1回再生（部分一致可）"""
+    await start_playback(ctx, query, loop_enabled=False)
+
+
+@bot.command(name="mloop")
+async def mloop(ctx, *, query: str = None):
+    """曲/プレイリストをループ再生。引数なしなら再生中のループを切り替え"""
+
+    if query is None:
+        state = get_music_state(ctx.guild.id)
+
+        if not state.running:
+            await ctx.send("使い方: `!mloop 曲名またはプレイリスト名`")
+            return
+
+        state.loop = not state.loop
+        await ctx.send(
+            "🔁 ループ: ON" if state.loop
+            else "ループ: OFF（今の曲・周回が終わったら停止します）"
         )
+        return
 
-        source = discord.FFmpegPCMAudio(temp_path)
-
-        # 再生終了後の処理
-        loop = asyncio.get_running_loop()
-
-        def after_playing(error):
-            if error:
-                print(f"音声再生エラー: {error}")
-
-            asyncio.run_coroutine_threadsafe(
-                finish_playback(voice_client, temp_path),
-                loop
-            )
-
-        voice_client.play(
-            source,
-            after=after_playing
-        )
-
-        await ctx.send(f"🎵 再生開始: **{track['name']}**")
-
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-
-        await ctx.send("音声の再生に失敗しました。")
-        print("音声再生エラー:", traceback.format_exc())
+    await start_playback(ctx, query, loop_enabled=True)
 
 
-async def finish_playback(voice_client, temp_path):
-    """再生終了後に一時ファイルを削除して切断する"""
+@bot.command(name="mstop")
+async def mstop(ctx):
+    """再生を停止する"""
 
-    try:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+    state = get_music_state(ctx.guild.id)
 
-        if voice_client.is_connected():
-            await voice_client.disconnect()
+    if not state.running:
+        await ctx.send("再生していません。")
+        return
 
-    except Exception as e:
-        print(f"再生終了処理エラー: {e}")
+    state.stop = True
 
+    if ctx.voice_client:
+        ctx.voice_client.stop()
+
+    await ctx.send("⏹ 停止しました。")
 
 if __name__ == "__main__":
     start_web_server()
