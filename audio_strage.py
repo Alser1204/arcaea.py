@@ -1,0 +1,272 @@
+
+import os
+import uuid
+import json
+import mimetypes
+import threading
+
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+
+import boto3
+from botocore.exceptions import ClientError
+
+
+# =========================
+# R2設定
+# =========================
+
+R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID")
+R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
+R2_BUCKET_NAME = os.getenv("R2_BUCKET_NAME")
+R2_ENDPOINT = os.getenv("R2_ENDPOINT")
+
+MAX_AUDIO_FILES = 50
+AUDIO_EXPIRE_HOURS = 24
+
+METADATA_KEY = "data/metadata.json"
+
+# 同時操作による管理情報の競合を防ぐ
+_storage_lock = threading.RLock()
+
+
+# =========================
+# R2クライアント
+# =========================
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=R2_ENDPOINT,
+    aws_access_key_id=R2_ACCESS_KEY_ID,
+    aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+    region_name="auto"
+)
+
+BUCKET = R2_BUCKET_NAME
+
+
+# =========================
+# 管理情報
+# =========================
+
+def _load_metadata():
+    """R2から管理情報を読み込む"""
+
+    try:
+        response = s3.get_object(
+            Bucket=BUCKET,
+            Key=METADATA_KEY
+        )
+
+        data = json.loads(response["Body"].read().decode("utf-8"))
+
+        data.setdefault("tracks", {})
+
+        return data
+
+    except ClientError as e:
+        error_code = e.response.get("Error", {}).get("Code")
+
+        if error_code in ("NoSuchKey", "404", "NotFound"):
+            return {"tracks": {}}
+
+        raise
+
+
+def _save_metadata(data):
+    """管理情報をR2に保存する"""
+
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=METADATA_KEY,
+        Body=json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2
+        ).encode("utf-8"),
+        ContentType="application/json"
+    )
+
+
+# =========================
+# 期限切れファイルの削除
+# =========================
+
+def cleanup_expired():
+    """アップロードから24時間経過した音声を削除"""
+
+    with _storage_lock:
+        data = _load_metadata()
+
+        now = datetime.now(timezone.utc)
+        expired_ids = []
+
+        for track_id, track in data["tracks"].items():
+            uploaded_at = datetime.fromisoformat(
+                track["uploaded_at"]
+            )
+
+            if now - uploaded_at >= timedelta(hours=AUDIO_EXPIRE_HOURS):
+                expired_ids.append(track_id)
+
+        for track_id in expired_ids:
+            track = data["tracks"].pop(track_id)
+
+            s3.delete_object(
+                Bucket=BUCKET,
+                Key=track["key"]
+            )
+
+        if expired_ids:
+            _save_metadata(data)
+
+        return len(expired_ids)
+
+
+# =========================
+# 音声アップロード
+# =========================
+
+def upload_audio(file_data, filename, track_name):
+    """
+    音声ファイルをR2にアップロードする
+
+    file_data: bytes
+    filename: 元のファイル名
+    track_name: 登録する曲名
+    """
+
+    if not file_data:
+        raise ValueError("ファイルが空です")
+
+    track_name = track_name.strip()
+
+    if not track_name:
+        raise ValueError("曲名を入力してください")
+
+    with _storage_lock:
+
+        cleanup_expired()
+
+        data = _load_metadata()
+        tracks = data["tracks"]
+
+        if len(tracks) >= MAX_AUDIO_FILES:
+            raise ValueError("登録できる音声ファイルは最大50件です")
+
+        # 曲名の重複を防止
+        for track in tracks.values():
+            if track["name"].casefold() == track_name.casefold():
+                raise ValueError("同じ曲名がすでに登録されています")
+
+        track_id = uuid.uuid4().hex
+
+        extension = Path(filename).suffix.lower()
+        key = f"audio/{track_id}{extension}"
+
+        content_type, _ = mimetypes.guess_type(filename)
+
+        if not content_type:
+            content_type = "application/octet-stream"
+
+        # R2にアップロード
+        s3.put_object(
+            Bucket=BUCKET,
+            Key=key,
+            Body=file_data,
+            ContentType=content_type
+        )
+
+        track = {
+            "id": track_id,
+            "name": track_name,
+            "filename": filename,
+            "key": key,
+            "size": len(file_data),
+            "uploaded_at": datetime.now(timezone.utc).isoformat()
+        }
+
+        tracks[track_id] = track
+
+        try:
+            _save_metadata(data)
+        except Exception:
+            # 管理情報の保存に失敗した場合はファイルも削除
+            s3.delete_object(Bucket=BUCKET, Key=key)
+            raise
+
+        return track
+
+
+# =========================
+# 音声一覧
+# =========================
+
+def list_audio():
+    """登録済み音声の一覧を取得"""
+
+    with _storage_lock:
+        cleanup_expired()
+
+        data = _load_metadata()
+
+        return sorted(
+            data["tracks"].values(),
+            key=lambda x: x["uploaded_at"]
+        )
+
+
+# =========================
+# 音声削除
+# =========================
+
+def delete_audio(track_id):
+    """IDを指定して音声を削除"""
+
+    with _storage_lock:
+        cleanup_expired()
+
+        data = _load_metadata()
+
+        track = data["tracks"].get(track_id)
+
+        if track is None:
+            return False
+
+        s3.delete_object(
+            Bucket=BUCKET,
+            Key=track["key"]
+        )
+
+        del data["tracks"][track_id]
+
+        _save_metadata(data)
+
+        return True
+
+
+# =========================
+# 音声ダウンロード
+# =========================
+
+def download_audio(track_id, destination):
+    """指定した音声を一時ファイルなどにダウンロード"""
+
+    with _storage_lock:
+        cleanup_expired()
+
+        data = _load_metadata()
+
+        track = data["tracks"].get(track_id)
+
+        if track is None:
+            raise ValueError("音声ファイルが見つかりません")
+
+        s3.download_file(
+            BUCKET,
+            track["key"],
+            str(destination)
+        )
+
+        return track
