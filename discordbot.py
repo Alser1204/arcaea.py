@@ -3725,6 +3725,45 @@ async def mstop(ctx):
 
     await ctx.send("⏹ 停止しました。")
 
+
+@bot.command(name="mtest")
+async def mtest(ctx):
+    """FFmpegで生成した440Hzの音を3秒流す（診断用）"""
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("先にボイスチャンネルに参加してください。")
+        return
+
+    channel = ctx.author.voice.channel
+    vc = ctx.guild.voice_client
+
+    if vc is None:
+        vc = await channel.connect()
+    elif vc.channel != channel:
+        await vc.move_to(channel)
+
+    import shutil
+    from importlib.metadata import version, PackageNotFoundError
+
+    print("ffmpeg:", shutil.which("ffmpeg"))
+    print("opus loaded:", discord.opus.is_loaded())
+    print("discord.py:", discord.__version__)
+    for pkg in ("PyNaCl", "davey"):
+        try:
+            print(pkg, version(pkg))
+        except PackageNotFoundError:
+            print(pkg, "未インストール")
+
+    source = discord.FFmpegPCMAudio(
+        "sine=frequency=440:duration=3",
+        before_options="-f lavfi"
+    )
+    vc.play(source, after=lambda e: print("mtest終了:", e))
+    await ctx.send("🔊 テスト音を再生します（3秒）")
+
+    await asyncio.sleep(5)
+    if vc.is_connected():
+        await vc.disconnect()
+
 if __name__ == "__main__":
     start_web_server()
     bot.run(TOKEN)
