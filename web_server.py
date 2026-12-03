@@ -1,4 +1,3 @@
-
 import os
 import threading
 from pathlib import Path
@@ -10,8 +9,15 @@ from flask import (
     url_for,
     render_template_string,
 )
+from markupsafe import escape
 
 from audio_storage import upload_audio, list_audio, delete_audio
+from playlist_storage import (
+    list_playlists,
+    save_playlist,
+    update_playlist,
+    delete_playlist,
+)
 
 app = Flask(__name__)
 app.secret_key = os.getenv("WEB_SECRET_KEY", "change-this-secret")
@@ -47,6 +53,10 @@ HTML = """
             padding: 12px;
             margin: 8px 0;
         }
+        input[type=checkbox] {
+            width: auto;
+            margin-right: 8px;
+        }
         button {
             border: none;
             border-radius: 8px;
@@ -69,20 +79,29 @@ HTML = """
             color: #666;
             font-size: 0.9em;
         }
+        .pl-tracks {
+            color: #666;
+            font-size: 0.9em;
+        }
+        .row {
+            display: flex;
+            gap: 8px;
+        }
+        .row a { flex: 1; }
     </style>
 </head>
 <body>
 
 <h1>音声管理</h1>
 
+{% if message %}
+<div class="message">
+    {{ message|safe }}
+</div>
+{% endif %}
+
 <div class="box">
     <h2>音声をアップロード</h2>
-
-    {% if message %}
-    <div class="message">
-        {{ message|safe }}
-    </div>
-    {% endif %}
 
     <form action="/upload" method="post" enctype="multipart/form-data">
 
@@ -115,11 +134,62 @@ HTML = """
 </div>
 
 <div class="box">
+    <h2>{{ "プレイリストを編集" if edit_pl else "プレイリストを作成" }}</h2>
+
+    <form id="plform" action="/playlist/save" method="post">
+        <input type="hidden" name="pid" value="{{ edit_pl.id if edit_pl else '' }}">
+        <input
+            type="text"
+            name="playlist_name"
+            value="{{ edit_pl.name if edit_pl else '' }}"
+            placeholder="プレイリスト名"
+            required
+        >
+        <p class="hint">
+            下の「登録済み音声」でチェックした曲が入ります（再生順は一覧の並び順）
+        </p>
+        <button type="submit">{{ "更新" if edit_pl else "作成" }}</button>
+        {% if edit_pl %}<a href="/">編集をやめる</a>{% endif %}
+    </form>
+</div>
+
+<div class="box">
+    <h2>プレイリスト ({{ playlists|length }})</h2>
+
+    {% for p in playlists %}
+    <div class="track">
+        <strong>{{ p.name }}</strong>
+        <p class="pl-tracks">
+            {{ p.track_names|join(" / ") if p.track_names else "（再生可能な曲なし）" }}
+            {% if p.missing %}<br>期限切れで外れた曲: {{ p.missing }}件{% endif %}
+        </p>
+        <div class="row">
+            <a href="/?edit={{ p.id }}"><button type="button">編集</button></a>
+            <form action="/playlist/delete/{{ p.id }}" method="post" style="flex:1">
+                <button class="delete" type="submit">削除</button>
+            </form>
+        </div>
+    </div>
+    {% else %}
+    <p>プレイリストはありません。</p>
+    {% endfor %}
+</div>
+
+<div class="box">
     <h2>登録済み音声 ({{ tracks|length }}/50)</h2>
 
     {% for track in tracks %}
     <div class="track">
-        <strong>{{ track.name }}</strong>
+        <label>
+            <input
+                type="checkbox"
+                name="track_ids"
+                value="{{ track.id }}"
+                form="plform"
+                {% if edit_pl and track.id in edit_pl.track_ids %}checked{% endif %}
+            >
+            <strong>{{ track.name }}</strong>
+        </label>
         <p>{{ track.filename }}</p>
 
         <form action="/delete/{{ track.id }}" method="post">
@@ -140,9 +210,25 @@ HTML = """
 def index():
     tracks = list_audio()
     message = request.args.get("message", "")
+    by_id = {t["id"]: t for t in tracks}
+
+    playlists = []
+    for p in list_playlists():
+        names = [by_id[i]["name"] for i in p["track_ids"] if i in by_id]
+        playlists.append({
+            **p,
+            "track_names": names,
+            "missing": len(p["track_ids"]) - len(names),
+        })
+
+    edit_id = request.args.get("edit")
+    edit_pl = next((p for p in playlists if p["id"] == edit_id), None)
+
     return render_template_string(
         HTML,
         tracks=tracks,
+        playlists=playlists,
+        edit_pl=edit_pl,
         message=message
     )
 
@@ -219,6 +305,36 @@ def upload():
 @app.route("/delete/<track_id>", methods=["POST"])
 def delete(track_id):
     delete_audio(track_id)
+    return redirect(url_for("index"))
+
+
+@app.route("/playlist/save", methods=["POST"])
+def playlist_save():
+    pid = request.form.get("pid", "").strip()
+    name = request.form.get("playlist_name", "")
+    track_ids = request.form.getlist("track_ids")
+
+    try:
+        if pid:
+            update_playlist(pid, name, track_ids)
+            message = "プレイリストを更新しました。"
+        else:
+            save_playlist(name, track_ids)
+            message = "プレイリストを作成しました。"
+
+    except ValueError as e:
+        message = str(escape(str(e)))
+
+    except Exception:
+        app.logger.exception("プレイリストの保存に失敗しました")
+        message = "プレイリストの保存に失敗しました。"
+
+    return redirect(url_for("index", message=message))
+
+
+@app.route("/playlist/delete/<pid>", methods=["POST"])
+def playlist_delete(pid):
+    delete_playlist(pid)
     return redirect(url_for("index"))
 
 
