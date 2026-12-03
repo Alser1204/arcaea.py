@@ -62,6 +62,13 @@ bot = commands.Bot(
 async def on_ready():
     print(f'ログインしました: {bot.user}')
     send_file.start()
+    from importlib.metadata import version, PackageNotFoundError
+    for pkg in ("discord.py", "PyNaCl", "davey"):
+        try:
+            print(pkg, version(pkg), flush=True)
+        except PackageNotFoundError:
+            print(pkg, "未インストール", flush=True)
+    print("opus loaded:", discord.opus.is_loaded(), flush=True)
 
 @bot.command(aliases=["dman"])
 async def deeman(ctx, bad:str="deeman"):
