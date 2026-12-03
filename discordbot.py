@@ -3537,7 +3537,7 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
-DEFAULT_VOLUME = 0.3  # 初期音量（0.0〜1.0）。ここを変えると再起動後の初期値が変わる
+DEFAULT_VOLUME = 0.1  # 初期音量（0.0〜1.0）。ここを変えると再起動後の初期値が変わる
 
 
 class MusicState:
