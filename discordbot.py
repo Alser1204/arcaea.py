@@ -3523,5 +3523,11 @@ def test_r2_connection():
         print("R2 connection failed!")
         print(e)
 
-test_r2_connection()
-bot.run(TOKEN)
+if __name__ == "__main__":
+    print("=== BOT START ===", flush=True)
+
+    test_r2_connection()
+
+    print("=== R2 TEST FINISHED ===", flush=True)
+
+    bot.run(TOKEN)
