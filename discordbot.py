@@ -30,7 +30,11 @@ from matching import find_one
 
 import logging
 
-logging.getLogger("discord.voice_client").setLevel(logging.DEBUG)
+voice_logger = logging.getLogger("discord.voice_client")
+voice_logger.setLevel(logging.DEBUG)
+
+for handler in logging.getLogger("discord").handlers:
+    handler.setLevel(logging.DEBUG)
 
 # Opusライブラリの読み込み
 try:
