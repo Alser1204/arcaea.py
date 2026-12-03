@@ -1,4 +1,3 @@
-import json
 import math
 import os
 import re
@@ -7,8 +6,11 @@ import tempfile
 from pathlib import Path
 
 TARGET_LUFS = -18.0   # 目標ラウドネス。小さくするほど静かになる
-TRUE_PEAK = -1.5
-LRA = 11.0
+PEAK_LIMIT = 0.89     # 約 -1dBFS。これを超えないよう制限する
+MAX_GAIN_DB = 20.0    # 極端な増幅を防ぐ上限
+MIN_GAIN_DB = -30.0   # 極端な減衰を防ぐ下限
+
+_I_RE = re.compile(r"I:\s+(-?\d+(?:\.\d+)?|-inf)\s+LUFS")
 
 
 def _run(cmd):
@@ -17,8 +19,9 @@ def _run(cmd):
 
 def normalize_audio(file_data: bytes, filename: str):
     """
-    音声をラウドネス正規化し、(正規化後のbytes, 新しいファイル名) を返す。
-    2パス方式：1回目で測定、2回目で補正して mp3 に出力する。
+    音声のラウドネスを揃え、(正規化後のbytes, 新しいファイル名) を返す。
+    1) ebur128で全体の音量を測定（軽い）
+    2) 目標との差分だけゲインをかけ、ピークをリミッターで抑えてmp3出力
     失敗した場合は例外を投げる。
     """
 
@@ -31,43 +34,34 @@ def normalize_audio(file_data: bytes, filename: str):
         with open(src, "wb") as f:
             f.write(file_data)
 
-        base = f"loudnorm=I={TARGET_LUFS}:TP={TRUE_PEAK}:LRA={LRA}"
-
-        # 1パス目：測定のみ
+        # 1) 測定
         r = _run([
-            "ffmpeg", "-hide_banner", "-nostdin",
+            "ffmpeg", "-hide_banner", "-nostdin", "-nostats",
             "-i", src, "-vn",
-            "-af", base + ":print_format=json",
+            "-af", "ebur128=framelog=quiet",
             "-f", "null", "-",
         ])
 
-        m = re.search(r'\{[^{}]*"input_i"[^{}]*\}', r.stderr, re.S)
-        if r.returncode != 0 or not m:
+        matches = _I_RE.findall(r.stderr)
+        if r.returncode != 0 or not matches:
             raise RuntimeError("音量の測定に失敗しました")
 
-        s = json.loads(m.group(0))
+        loudness = float(matches[-1])
 
-        # 無音ファイルなどは測定値が -inf になるため正規化しない
-        if not math.isfinite(float(s["input_i"])):
+        if not math.isfinite(loudness):
             raise RuntimeError("無音のため正規化できません")
 
-        af = (
-            base
-            + f":measured_I={s['input_i']}"
-            + f":measured_TP={s['input_tp']}"
-            + f":measured_LRA={s['input_lra']}"
-            + f":measured_thresh={s['input_thresh']}"
-            + f":offset={s['target_offset']}"
-            + ":linear=true"
-        )
+        gain = max(MIN_GAIN_DB, min(MAX_GAIN_DB, TARGET_LUFS - loudness))
 
-        # 2パス目：補正して mp3 で出力
+        # 2) 補正して出力
+        af = f"volume={gain:.2f}dB,alimiter=limit={PEAK_LIMIT}:level=0"
+
         r = _run([
             "ffmpeg", "-hide_banner", "-nostdin", "-y",
             "-i", src, "-vn",
             "-af", af,
             "-ar", "48000", "-ac", "2",
-            "-c:a", "libmp3lame", "-q:a", "2",
+            "-c:a", "libmp3lame", "-q:a", "3",
             dst,
         ])
 
