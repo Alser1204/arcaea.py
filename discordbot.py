@@ -43,9 +43,14 @@ handler.setFormatter(
 voice_logger.addHandler(handler)
 voice_logger.propagate = False
 
-# Opusライブラリの読み込み
+opus_path = os.path.join(
+    os.path.dirname(discord.__file__),
+    "bin",
+    "libopus-0.x64.dll"
+)
+
 try:
-    discord.opus.load_opus("libopus.so.0")
+    discord.opus.load_opus(opus_path)
     print("Opus読み込み成功:", discord.opus.is_loaded())
 except Exception as e:
     print("Opus読み込み失敗:", repr(e))
@@ -3344,7 +3349,7 @@ def get_last_char(word):
 # =========================
 # MeCab初期化
 # =========================
-mecab = MeCab.Tagger("-d /var/lib/mecab/dic/ipadic-utf8")
+mecab = MeCab.Tagger()
 
 def get_reading_mecab(word):
     """MeCabで単語の読み（ひらがな）を取得。取得できなければ入力をそのまま正規化して返す"""
@@ -3792,6 +3797,10 @@ async def mtest(ctx):
     await asyncio.sleep(5)
     if vc.is_connected():
         await vc.disconnect()
+
+import logging
+for name in ("discord.voice_state", "discord.voice_client", "discord.player"):
+    logging.getLogger(name).setLevel(logging.DEBUG)
 
 if __name__ == "__main__":
     start_web_server()
