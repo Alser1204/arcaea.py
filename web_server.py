@@ -337,8 +337,14 @@ def index():
     )
 
 
+NORMALIZE_ENABLED = False  # True にすると、アップロード時に音量を揃える
+
+
 def _normalize_safe(file_data, filename):
     """音量を正規化する。失敗したら元の音声をそのまま返す"""
+    if not NORMALIZE_ENABLED:
+        return file_data, filename
+
     try:
         return normalize_audio(file_data, filename)
     except Exception:
