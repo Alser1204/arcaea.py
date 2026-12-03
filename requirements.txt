@@ -4,3 +4,5 @@ python-dotenv
 matplotlib
 mecab-python3
 jaconv
+PyNaCl
+aiohttp
