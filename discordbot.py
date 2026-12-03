@@ -19,6 +19,7 @@ import datetime
 from discord.utils import escape_markdown
 import csv
 import jaconv
+import boto3
 
 from audio_storage import upload_audio, list_audio
 
@@ -3497,22 +3498,4 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
-
-import boto3
-
-# R2アップロードテスト
-try:
-    test_track = upload_audio(
-        file_data=b"R2 upload test",
-        filename="test.mp3",
-        track_name="R2接続テスト"
-    )
-
-    print("アップロード成功:", test_track, flush=True)
-
-    print("登録済み音声:", list_audio(), flush=True)
-
-except Exception as e:
-    print("アップロードテスト失敗:", repr(e), flush=True)
-    
 bot.run(TOKEN)
