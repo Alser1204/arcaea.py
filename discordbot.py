@@ -20,6 +20,8 @@ from discord.utils import escape_markdown
 import csv
 import jaconv
 
+from audio_storage import upload_audio, list_audio
+
 # サーバーごとのデフォルト設定を保持する辞書
 server_settings = {}
 
@@ -3498,36 +3500,19 @@ async def shiritori_end(ctx):
 
 import boto3
 
-def test_r2_connection():
-    try:
-        s3 = boto3.client(
-            "s3",
-            endpoint_url=os.getenv("R2_ENDPOINT"),
-            aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID"),
-            aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY"),
-            region_name="auto"
-        )
+# R2アップロードテスト
+try:
+    test_track = upload_audio(
+        file_data=b"R2 upload test",
+        filename="test.mp3",
+        track_name="R2接続テスト"
+    )
 
-        bucket = os.getenv("R2_BUCKET_NAME")
+    print("アップロード成功:", test_track, flush=True)
 
-        response = s3.list_objects_v2(
-            Bucket=bucket,
-            MaxKeys=5
-        )
+    print("登録済み音声:", list_audio(), flush=True)
 
-        print("R2 connection successful!")
-        print(f"Bucket: {bucket}")
-        print(f"Objects: {response.get('Contents', [])}")
-
-    except Exception as e:
-        print("R2 connection failed!")
-        print(e)
-
-if __name__ == "__main__":
-    print("=== BOT START ===", flush=True)
-
-    test_r2_connection()
-
-    print("=== R2 TEST FINISHED ===", flush=True)
-
-    bot.run(TOKEN)
+except Exception as e:
+    print("アップロードテスト失敗:", repr(e), flush=True)
+    
+bot.run(TOKEN)
