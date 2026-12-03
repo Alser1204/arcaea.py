@@ -33,8 +33,15 @@ import logging
 voice_logger = logging.getLogger("discord.voice_client")
 voice_logger.setLevel(logging.DEBUG)
 
-for handler in logging.getLogger("discord").handlers:
-    handler.setLevel(logging.DEBUG)
+handler = logging.StreamHandler()
+handler.setLevel(logging.DEBUG)
+handler.setFormatter(
+    logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+)
+voice_logger.addHandler(handler)
+voice_logger.propagate = False
 
 # Opusライブラリの読み込み
 try:
