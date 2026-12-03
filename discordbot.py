@@ -20,7 +20,7 @@ from discord.utils import escape_markdown
 import csv
 import jaconv
 import boto3
-
+from web_server import start_web_server
 from audio_storage import upload_audio, list_audio
 
 # サーバーごとのデフォルト設定を保持する辞書
@@ -3497,5 +3497,6 @@ async def shiritori_end(ctx):
     else:
         await ctx.send("進行中のしりとりはありません")
 
-
-bot.run(TOKEN)
+if __name__ == "__main__":
+    start_web_server()
+    bot.run(TOKEN)
