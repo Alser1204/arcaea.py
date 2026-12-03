@@ -28,6 +28,13 @@ import traceback
 from playlist_storage import list_playlists
 from matching import find_one
 
+# Opusライブラリの読み込み
+try:
+    discord.opus.load_opus("libopus.so.0")
+    print("Opus読み込み成功:", discord.opus.is_loaded())
+except Exception as e:
+    print("Opus読み込み失敗:", repr(e))
+
 # サーバーごとのデフォルト設定を保持する辞書
 server_settings = {}
 
