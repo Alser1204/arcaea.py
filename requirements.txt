@@ -5,7 +5,7 @@ mecab-python3
 jaconv
 PyNaCl
 discord.py[voice]
-davey
+davey>=0.1.7,<0.2
 aiohttp
 boto3
 Flask
