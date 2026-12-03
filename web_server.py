@@ -1,6 +1,7 @@
 import os
 import threading
 from pathlib import Path
+from audio_normalize import normalize_audio
 
 from flask import (
     Flask,
@@ -268,6 +269,12 @@ def upload():
         if len(file_data) > MAX_FILE_SIZE:
             errors.append(f"{filename}: 100MBを超えています")
             continue
+
+        # 音量を正規化（失敗したら元の音声をそのまま登録）
+        try:
+            file_data, filename = normalize_audio(file_data, filename)
+        except Exception:
+            app.logger.exception("音量の正規化に失敗したため、元の音声を登録します")
 
         try:
             upload_audio(
