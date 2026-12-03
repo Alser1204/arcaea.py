@@ -3537,11 +3537,16 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
+DEFAULT_VOLUME = 0.3  # 初期音量（0.0〜1.0）。ここを変えると再起動後の初期値が変わる
+
+
 class MusicState:
     def __init__(self):
         self.running = False
         self.loop = False
         self.stop = False
+        self.volume = DEFAULT_VOLUME
+        self.source = None  # 再生中の音源（再生中に音量を変えるため）
 
 
 _music_states = {}
@@ -3593,7 +3598,7 @@ async def resolve_target(ctx, query):
     return obj["name"], seq, "playlist"
 
 
-async def play_file(voice_client, path):
+async def play_file(voice_client, path, state):
     """1ファイルを再生し、終わる（または停止される）まで待つ"""
 
     loop = asyncio.get_running_loop()
@@ -3604,9 +3609,17 @@ async def play_file(voice_client, path):
             lambda: done.done() or done.set_result(error)
         )
 
-    voice_client.play(discord.FFmpegPCMAudio(path), after=after)
+    source = discord.PCMVolumeTransformer(
+        discord.FFmpegPCMAudio(path),
+        volume=state.volume
+    )
+    state.source = source
+
+    voice_client.play(source, after=after)
 
     error = await done
+    state.source = None
+
     if error:
         print(f"音声再生エラー: {error}")
 
@@ -3645,7 +3658,7 @@ async def run_player(ctx, state, voice_client, tracks, loop_enabled):
                             pass
                         continue
 
-                await play_file(voice_client, path)
+                await play_file(voice_client, path, state)
                 played += 1
 
             # 1曲も再生できなかった周回があればループを打ち切る（無限ループ防止）
@@ -3665,6 +3678,7 @@ async def run_player(ctx, state, voice_client, tracks, loop_enabled):
 
         state.running = False
         state.loop = False
+        state.source = None
 
         try:
             if voice_client.is_connected():
@@ -3759,6 +3773,25 @@ async def mstop(ctx):
 
     await ctx.send("⏹ 停止しました。")
 
+
+@bot.command(name="mvol")
+async def mvol(ctx, percent: int = None):
+    """音量を設定する（0〜100）。引数なしで現在の音量を表示"""
+
+    state = get_music_state(ctx.guild.id)
+
+    if percent is None:
+        await ctx.send(f"🔈 現在の音量: {round(state.volume * 100)}%")
+        return
+
+    percent = max(0, min(100, percent))
+    state.volume = percent / 100
+
+    # 再生中なら即座に反映
+    if state.source is not None:
+        state.source.volume = state.volume
+
+    await ctx.send(f"🔊 音量を {percent}% にしました。")
 
 @bot.command(name="mtest")
 async def mtest(ctx):
