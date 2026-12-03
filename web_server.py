@@ -1,7 +1,7 @@
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from audio_normalize import normalize_audio
 
 from flask import (
     Flask,
@@ -12,6 +12,7 @@ from flask import (
 )
 from markupsafe import escape
 
+from audio_normalize import normalize_audio
 from audio_storage import upload_audio, list_audio, delete_audio
 from playlist_storage import (
     list_playlists,
@@ -25,6 +26,7 @@ app.secret_key = os.getenv("WEB_SECRET_KEY", "change-this-secret")
 
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
 MAX_FILES_PER_UPLOAD = 50
+NORMALIZE_WORKERS = 3  # 同時に正規化するファイル数
 
 HTML = """
 <!DOCTYPE html>
@@ -234,15 +236,21 @@ def index():
     )
 
 
+def _normalize_safe(file_data, filename):
+    """音量を正規化する。失敗したら元の音声をそのまま返す"""
+    try:
+        return normalize_audio(file_data, filename)
+    except Exception:
+        app.logger.exception("音量の正規化に失敗したため、元の音声を登録します")
+        return file_data, filename
+
+
 @app.route("/upload", methods=["POST"])
 def upload():
-    uploaded_files = request.files.getlist("audio_file")
-    track_name = request.form.get("track_name", "").strip()
-
-    # 空のファイル入力を除外
     uploaded_files = [
-        f for f in uploaded_files if f.filename
+        f for f in request.files.getlist("audio_file") if f.filename
     ]
+    track_name = request.form.get("track_name", "").strip()
 
     if not uploaded_files:
         return "ファイルが選択されていません", 400
@@ -253,45 +261,52 @@ def upload():
     success_count = 0
     errors = []
 
-    for uploaded_file in uploaded_files:
-        filename = Path(uploaded_file.filename).name
+    # メモリを使いすぎないよう、NORMALIZE_WORKERS件ずつ処理する
+    for i in range(0, len(uploaded_files), NORMALIZE_WORKERS):
+        chunk = uploaded_files[i:i + NORMALIZE_WORKERS]
+        items = []  # (元のファイル名, 曲名, データ)
 
-        # 1ファイルなら入力された曲名を使用
-        # 空欄ならファイル名（拡張子なし）を使用
-        # 複数ファイルなら各ファイル名を使用
-        if len(uploaded_files) == 1 and track_name:
-            name = track_name
-        else:
-            name = Path(filename).stem
+        for uploaded_file in chunk:
+            filename = Path(uploaded_file.filename).name
 
-        file_data = uploaded_file.read(MAX_FILE_SIZE + 1)
+            # 1ファイルなら入力された曲名を使用
+            # 空欄ならファイル名（拡張子なし）を使用
+            # 複数ファイルなら各ファイル名を使用
+            if len(uploaded_files) == 1 and track_name:
+                name = track_name
+            else:
+                name = Path(filename).stem
 
-        if len(file_data) > MAX_FILE_SIZE:
-            errors.append(f"{filename}: 100MBを超えています")
-            continue
+            file_data = uploaded_file.read(MAX_FILE_SIZE + 1)
 
-        # 音量を正規化（失敗したら元の音声をそのまま登録）
-        try:
-            file_data, filename = normalize_audio(file_data, filename)
-        except Exception:
-            app.logger.exception("音量の正規化に失敗したため、元の音声を登録します")
+            if len(file_data) > MAX_FILE_SIZE:
+                errors.append(f"{filename}: 100MBを超えています")
+                continue
 
-        try:
-            upload_audio(
-                file_data=file_data,
-                filename=filename,
-                track_name=name
-            )
-            success_count += 1
+            items.append((filename, name, file_data))
 
-        except ValueError as e:
-            errors.append(f"{filename}: {e}")
+        # 並列で正規化
+        with ThreadPoolExecutor(max_workers=NORMALIZE_WORKERS) as ex:
+            results = list(ex.map(
+                lambda it: _normalize_safe(it[2], it[0]), items
+            ))
 
-        except Exception:
-            app.logger.exception(
-                "音声アップロードに失敗しました"
-            )
-            errors.append(f"{filename}: アップロードに失敗しました")
+        # 登録は1件ずつ（管理情報の競合を避ける）
+        for (orig_name, name, _), (data, new_filename) in zip(items, results):
+            try:
+                upload_audio(
+                    file_data=data,
+                    filename=new_filename,
+                    track_name=name
+                )
+                success_count += 1
+
+            except ValueError as e:
+                errors.append(f"{orig_name}: {e}")
+
+            except Exception:
+                app.logger.exception("音声アップロードに失敗しました")
+                errors.append(f"{orig_name}: アップロードに失敗しました")
 
     message = f"{success_count}件アップロードしました。"
 
@@ -304,9 +319,7 @@ def upload():
             for error in errors
         )
 
-    return redirect(
-        url_for("index", message=message)
-    )
+    return redirect(url_for("index", message=message))
 
 
 @app.route("/delete/<track_id>", methods=["POST"])
