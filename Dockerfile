@@ -6,14 +6,15 @@ RUN apt-get update && apt-get install -y \
     mecab-ipadic-utf8 \
     swig \
     git \
-    && apt-get clean
+    ffmpeg \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 https://github.com/taku910/mecab.git /tmp/mecab && \
     mkdir -p /app/ipadic_csv && \
     cp /tmp/mecab/mecab-ipadic/*.csv /app/ipadic_csv/ && \
     rm -rf /tmp/mecab
 
-# mecabrcのシンボリックリンクを作成
 RUN ln -s /etc/mecabrc /usr/local/etc/mecabrc
 
 WORKDIR /app
