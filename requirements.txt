@@ -5,6 +5,7 @@ matplotlib
 mecab-python3
 jaconv
 PyNaCl
+discord.py[voice]
 davey
 aiohttp
 boto3
