@@ -36,64 +36,132 @@ HTML = """
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>音声管理</title>
     <style>
+        * { box-sizing: border-box; }
         body {
             font-family: sans-serif;
-            max-width: 700px;
-            margin: 30px auto;
-            padding: 0 16px;
+            margin: 0;
+            padding: 16px;
             background: #f5f5f5;
+            color: #222;
         }
-        h1 { text-align: center; }
+        .wrap { max-width: 1000px; margin: 0 auto; }
+        h1 { text-align: center; font-size: 1.4em; margin: 8px 0 16px; }
+
+        .message {
+            background: #e8eef7;
+            padding: 12px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+        }
+
+        /* スマホ: 1列（アップロード → 曲一覧 → プレイリスト作成 → プレイリスト一覧） */
+        .layout {
+            display: grid;
+            grid-template-columns: 1fr;
+            grid-template-areas:
+                "upload"
+                "tracks"
+                "plform"
+                "playlists";
+            gap: 16px;
+            align-items: start;
+        }
+        /* PC: 2列（左: 操作 / 右: 曲一覧） */
+        @media (min-width: 800px) {
+            .layout {
+                grid-template-columns: 1fr 1fr;
+                grid-template-areas:
+                    "upload tracks"
+                    "plform tracks"
+                    "playlists tracks";
+            }
+        }
+        .a-upload { grid-area: upload; }
+        .a-tracks { grid-area: tracks; }
+        .a-plform { grid-area: plform; }
+        .a-playlists { grid-area: playlists; }
+
         .box {
             background: white;
-            padding: 20px;
-            margin-bottom: 20px;
+            padding: 14px 16px;
             border-radius: 12px;
         }
-        input, button {
-            box-sizing: border-box;
+        h2 { font-size: 1.05em; margin: 0 0 8px; }
+
+        details > summary {
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 1.05em;
+        }
+        details[open] > summary { margin-bottom: 10px; }
+
+        input[type=text], input[type=file] {
             width: 100%;
-            padding: 12px;
-            margin: 8px 0;
+            padding: 10px;
+            margin: 6px 0;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            background: white;
         }
-        input[type=checkbox] {
-            width: auto;
-            margin-right: 8px;
-        }
-        button {
+        input[type=checkbox] { width: 18px; height: 18px; flex: none; }
+
+        button, .btn {
             border: none;
             border-radius: 8px;
             background: #333;
             color: white;
             cursor: pointer;
+            padding: 10px 14px;
+            font-size: 0.95em;
+            text-decoration: none;
+            display: inline-block;
         }
+        .btn-block { width: 100%; margin-top: 6px; text-align: center; }
+        .btn-sm { padding: 6px 10px; font-size: 0.85em; }
+        .btn-sub { background: #888; }
         .delete { background: #c0392b; }
-        .track {
-            border-bottom: 1px solid #ddd;
-            padding: 12px 0;
-        }
-        .message {
-            background: #eee;
-            padding: 12px;
-            border-radius: 8px;
-            margin-bottom: 15px;
-        }
-        .hint {
-            color: #666;
-            font-size: 0.9em;
-        }
-        .pl-tracks {
-            color: #666;
-            font-size: 0.9em;
-        }
-        .row {
+
+        .hint { color: #666; font-size: 0.85em; margin: 4px 0; }
+
+        /* 一覧: 高さを制限して中だけスクロール */
+        .scroll { max-height: 55vh; overflow-y: auto; }
+        .item {
             display: flex;
+            align-items: center;
             gap: 8px;
+            padding: 8px 0;
+            border-bottom: 1px solid #eee;
         }
-        .row a { flex: 1; }
+        .item:last-child { border-bottom: none; }
+        .item form { margin: 0; }
+        .item label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex: 1;
+            min-width: 0;
+            cursor: pointer;
+        }
+        .item-main { flex: 1; min-width: 0; }
+        .item-title {
+            font-weight: bold;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .item-sub {
+            color: #666;
+            font-size: 0.8em;
+            font-weight: normal;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .empty { color: #666; margin: 4px 0; }
     </style>
 </head>
 <body>
+<div class="wrap">
 
 <h1>音声管理</h1>
 
@@ -103,106 +171,139 @@ HTML = """
 </div>
 {% endif %}
 
-<div class="box">
-    <h2>音声をアップロード</h2>
+<div class="layout">
 
-    <form action="/upload" method="post" enctype="multipart/form-data">
-
-        <label>曲名（1ファイルの場合のみ使用）</label>
-        <input
-            type="text"
-            name="track_name"
-            placeholder="空欄ならファイル名を使用"
-        >
-
-        <p class="hint">
-            複数ファイルを選択した場合は、それぞれのファイル名が曲名になります。
-        </p>
-
-        <label>音声ファイル</label>
-        <input
-            type="file"
-            name="audio_file"
-            accept="audio/*"
-            multiple
-            required
-        >
-
-        <p class="hint">
-            一度に最大50ファイル、1ファイル100MBまで
-        </p>
-
-        <button type="submit">アップロード</button>
-    </form>
-</div>
-
-<div class="box">
-    <h2>{{ "プレイリストを編集" if edit_pl else "プレイリストを作成" }}</h2>
-
-    <form id="plform" action="/playlist/save" method="post">
-        <input type="hidden" name="pid" value="{{ edit_pl.id if edit_pl else '' }}">
-        <input
-            type="text"
-            name="playlist_name"
-            value="{{ edit_pl.name if edit_pl else '' }}"
-            placeholder="プレイリスト名"
-            required
-        >
-        <p class="hint">
-            下の「登録済み音声」でチェックした曲が入ります（再生順は一覧の並び順）
-        </p>
-        <button type="submit">{{ "更新" if edit_pl else "作成" }}</button>
-        {% if edit_pl %}<a href="/">編集をやめる</a>{% endif %}
-    </form>
-</div>
-
-<div class="box">
-    <h2>プレイリスト ({{ playlists|length }})</h2>
-
-    {% for p in playlists %}
-    <div class="track">
-        <strong>{{ p.name }}</strong>
-        <p class="pl-tracks">
-            {{ p.track_names|join(" / ") if p.track_names else "（再生可能な曲なし）" }}
-            {% if p.missing %}<br>期限切れで外れた曲: {{ p.missing }}件{% endif %}
-        </p>
-        <div class="row">
-            <a href="/?edit={{ p.id }}"><button type="button">編集</button></a>
-            <form action="/playlist/delete/{{ p.id }}" method="post" style="flex:1">
-                <button class="delete" type="submit">削除</button>
+    <!-- アップロード -->
+    <div class="box a-upload">
+        <details open>
+            <summary>音声をアップロード</summary>
+            <form action="/upload" method="post" enctype="multipart/form-data">
+                <input
+                    type="text"
+                    name="track_name"
+                    placeholder="曲名（1ファイルのみ。空欄ならファイル名）"
+                >
+                <input
+                    type="file"
+                    name="audio_file"
+                    accept="audio/*"
+                    multiple
+                    required
+                >
+                <p class="hint">
+                    最大50ファイル／1ファイル100MBまで。複数選択時はファイル名が曲名になります。
+                </p>
+                <button class="btn-block" type="submit">アップロード</button>
             </form>
+        </details>
+    </div>
+
+    <!-- 登録済み音声 -->
+    <div class="box a-tracks">
+        <h2>登録済み音声 ({{ tracks|length }}/50)</h2>
+        <input type="text" id="filter" placeholder="曲名で絞り込み">
+        <div class="scroll" id="tracklist">
+            {% for track in tracks %}
+            <div class="item" data-name="{{ track.name|lower }}">
+                <label>
+                    <input
+                        type="checkbox"
+                        class="trk"
+                        name="track_ids"
+                        value="{{ track.id }}"
+                        form="plform"
+                        {% if edit_pl and track.id in edit_pl.track_ids %}checked{% endif %}
+                    >
+                    <span class="item-main">
+                        <div class="item-title">{{ track.name }}</div>
+                        <div class="item-sub">{{ track.filename }}</div>
+                    </span>
+                </label>
+                <form action="/delete/{{ track.id }}" method="post"
+                      onsubmit="return confirm('削除しますか？')">
+                    <button class="delete btn-sm" type="submit">削除</button>
+                </form>
+            </div>
+            {% else %}
+            <p class="empty">登録された音声はありません。</p>
+            {% endfor %}
         </div>
     </div>
-    {% else %}
-    <p>プレイリストはありません。</p>
-    {% endfor %}
-</div>
 
-<div class="box">
-    <h2>登録済み音声 ({{ tracks|length }}/50)</h2>
-
-    {% for track in tracks %}
-    <div class="track">
-        <label>
-            <input
-                type="checkbox"
-                name="track_ids"
-                value="{{ track.id }}"
-                form="plform"
-                {% if edit_pl and track.id in edit_pl.track_ids %}checked{% endif %}
-            >
-            <strong>{{ track.name }}</strong>
-        </label>
-        <p>{{ track.filename }}</p>
-
-        <form action="/delete/{{ track.id }}" method="post">
-            <button class="delete" type="submit">削除</button>
-        </form>
+    <!-- プレイリスト作成・編集 -->
+    <div class="box a-plform">
+        <details open>
+            <summary>{{ "プレイリストを編集" if edit_pl else "プレイリストを作成" }}</summary>
+            <form id="plform" action="/playlist/save" method="post">
+                <input type="hidden" name="pid" value="{{ edit_pl.id if edit_pl else '' }}">
+                <input
+                    type="text"
+                    name="playlist_name"
+                    value="{{ edit_pl.name if edit_pl else '' }}"
+                    placeholder="プレイリスト名"
+                    required
+                >
+                <p class="hint">
+                    「登録済み音声」でチェックした曲が入ります（再生順は一覧の並び順）
+                </p>
+                <button class="btn-block" type="submit">
+                    {{ "更新" if edit_pl else "作成" }}（選択 <span id="selcount">0</span> 曲）
+                </button>
+                {% if edit_pl %}
+                <a class="btn btn-sub btn-block" href="/">編集をやめる</a>
+                {% endif %}
+            </form>
+        </details>
     </div>
-    {% else %}
-    <p>登録された音声はありません。</p>
-    {% endfor %}
+
+    <!-- プレイリスト一覧 -->
+    <div class="box a-playlists">
+        <h2>プレイリスト ({{ playlists|length }})</h2>
+        <div class="scroll">
+            {% for p in playlists %}
+            <div class="item">
+                <div class="item-main">
+                    <div class="item-title">
+                        {{ p.name }}
+                        <span class="item-sub">({{ p.track_names|length }}曲)</span>
+                    </div>
+                    <div class="item-sub">
+                        {{ p.track_names|join(" / ") if p.track_names else "（再生可能な曲なし）" }}{% if p.missing %} ・期限切れ{{ p.missing }}件{% endif %}
+                    </div>
+                </div>
+                <a class="btn btn-sm" href="/?edit={{ p.id }}">編集</a>
+                <form action="/playlist/delete/{{ p.id }}" method="post"
+                      onsubmit="return confirm('削除しますか？')">
+                    <button class="delete btn-sm" type="submit">削除</button>
+                </form>
+            </div>
+            {% else %}
+            <p class="empty">プレイリストはありません。</p>
+            {% endfor %}
+        </div>
+    </div>
+
 </div>
+</div>
+
+<script>
+    // 曲名での絞り込み
+    const filterInput = document.getElementById("filter");
+    filterInput.addEventListener("input", () => {
+        const v = filterInput.value.trim().toLowerCase();
+        document.querySelectorAll("#tracklist .item").forEach(el => {
+            el.style.display = el.dataset.name.includes(v) ? "" : "none";
+        });
+    });
+
+    // 選択中の曲数を表示
+    function updateCount() {
+        document.getElementById("selcount").textContent =
+            document.querySelectorAll(".trk:checked").length;
+    }
+    document.querySelectorAll(".trk").forEach(c => c.addEventListener("change", updateCount));
+    updateCount();
+</script>
 
 </body>
 </html>
