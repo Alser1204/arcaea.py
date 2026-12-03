@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-TARGET_LUFS = -18.0   # 目標ラウドネス。小さくするほど静かになる
+TARGET_LUFS = -24.0   # 目標ラウドネス。小さくするほど静かになる
 PEAK_LIMIT = 0.89     # 約 -1dBFS。これを超えないよう制限する
 MAX_GAIN_DB = 20.0    # 極端な増幅を防ぐ上限
 MIN_GAIN_DB = -30.0   # 極端な減衰を防ぐ下限
