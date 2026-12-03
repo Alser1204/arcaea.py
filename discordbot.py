@@ -3757,10 +3757,25 @@ async def mtest(ctx):
         "sine=frequency=440:duration=3",
         before_options="-f lavfi"
     )
-    vc.play(source, after=lambda e: print("mtest終了:", e))
-    await ctx.send("🔊 テスト音を再生します（3秒）")
-
-    await asyncio.sleep(5)
+    def after(error):
+        print("mtest終了:", repr(error))
+    
+    vc.play(source, after=after)
+    
+    await ctx.send(
+        f"🔊 テスト音を再生します（3秒）\n"
+        f"接続状態: {vc.is_connected()}\n"
+        f"再生状態: {vc.is_playing()}"
+    )
+    
+    await asyncio.sleep(1)
+    
+    await ctx.send(
+        f"1秒後の再生状態: {vc.is_playing()}"
+    )
+    
+    await asyncio.sleep(4)    
+    
     if vc.is_connected():
         await vc.disconnect()
 
