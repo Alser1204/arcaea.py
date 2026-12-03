@@ -21,7 +21,10 @@ import csv
 import jaconv
 import boto3
 from web_server import start_web_server
-from audio_storage import upload_audio, list_audio
+from audio_storage import upload_audio, list_audio, download_audio
+import tempfile
+from pathlib import Path
+import traceback
 
 # サーバーごとのデフォルト設定を保持する辞書
 server_settings = {}
@@ -3496,6 +3499,110 @@ async def shiritori_end(ctx):
         await ctx.send("しりとりを終了しました")
     else:
         await ctx.send("進行中のしりとりはありません")
+
+
+@bot.command(name="mplay")
+async def mplay(ctx, *, track_name: str):
+    """登録済みの音声を再生する"""
+
+    # コマンド実行者がボイスチャンネルにいるか確認
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("先にボイスチャンネルに参加してください。")
+        return
+
+    # 曲名から登録済み音声を検索
+    tracks = await asyncio.to_thread(list_audio)
+
+    track = next(
+        (
+            t for t in tracks
+            if t["name"].casefold() == track_name.casefold()
+        ),
+        None
+    )
+
+    if track is None:
+        await ctx.send(f"「{track_name}」は登録されていません。")
+        return
+
+    channel = ctx.author.voice.channel
+    voice_client = ctx.guild.voice_client
+
+    # すでに別の曲を再生している場合
+    if voice_client and voice_client.is_playing():
+        await ctx.send("現在、別の音声を再生中です。")
+        return
+
+    # ボイスチャンネルに接続
+    try:
+        if voice_client is None:
+            voice_client = await channel.connect()
+        elif voice_client.channel != channel:
+            await voice_client.move_to(channel)
+
+    except Exception:
+        await ctx.send("ボイスチャンネルへの接続に失敗しました。")
+        return
+
+    # 一時ファイルを作成してR2からダウンロード
+    suffix = Path(track["filename"]).suffix or ".mp3"
+
+    temp_file = tempfile.NamedTemporaryFile(
+        suffix=suffix,
+        delete=False
+    )
+    temp_path = temp_file.name
+    temp_file.close()
+
+    try:
+        await asyncio.to_thread(
+            download_audio,
+            track["id"],
+            temp_path
+        )
+
+        source = discord.FFmpegPCMAudio(temp_path)
+
+        # 再生終了後の処理
+        loop = asyncio.get_running_loop()
+
+        def after_playing(error):
+            if error:
+                print(f"音声再生エラー: {error}")
+
+            asyncio.run_coroutine_threadsafe(
+                finish_playback(voice_client, temp_path),
+                loop
+            )
+
+        voice_client.play(
+            source,
+            after=after_playing
+        )
+
+        await ctx.send(f"🎵 再生開始: **{track['name']}**")
+
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        await ctx.send("音声の再生に失敗しました。")
+        print("音声再生エラー:", traceback.format_exc())
+
+
+async def finish_playback(voice_client, temp_path):
+    """再生終了後に一時ファイルを削除して切断する"""
+
+    try:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        if voice_client.is_connected():
+            await voice_client.disconnect()
+
+    except Exception as e:
+        print(f"再生終了処理エラー: {e}")
+
 
 if __name__ == "__main__":
     start_web_server()
