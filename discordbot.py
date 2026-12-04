@@ -3737,13 +3737,12 @@ async def start_playback(ctx, query, loop_enabled):
 @bot.command(name="mhelp")
 async def mhelp(ctx):
     await ctx.send("""\
-        - !mplay
-        - !mloop
-        - !mstop
-        - !mvol
-        - !mtest
-        - !mlink
-    """)
+- !mplay
+- !mloop
+- !mstop
+- !mvol
+- !mtest
+- !mlink""")
 
 @bot.command(aliases=["mp"])
 async def mplay(ctx, *, query: str):
