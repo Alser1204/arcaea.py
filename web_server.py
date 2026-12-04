@@ -227,11 +227,11 @@ HTML = """
             <button type="submit" form="plform" formaction="/delete_selected" formnovalidate
                     class="delete btn-sm"
                     onclick="return confirm('チェックした曲を削除しますか？')">選択削除</button>
-            <form action="/delete_all" method="post" style="margin:0 0 6px"
-                  onsubmit="return confirm('登録済みの音声をすべて削除します。よろしいですか？')">
-                <button type="submit" class="delete btn-sm">全件削除</button>
-            </form>
         </div>
+        <form action="/delete_all" method="post" style="margin:0 0 6px"
+                onsubmit="return confirm('登録済みの音声をすべて削除します。よろしいですか？')">
+             <button type="submit" class="delete btn-sm">全件削除</button>
+        </form>
         <div class="scroll" id="tracklist">
             {% for track in tracks %}
             <div class="item" data-name="{{ track.name|lower }}">
