@@ -3,7 +3,7 @@ import uuid
 
 from botocore.exceptions import ClientError
 
-from audio_storage import s3, BUCKET, _storage_lock
+from audio_storage import s3, BUCKET, _storage_lock, normalize_owner, _owner_of
 
 PLAYLIST_KEY = "data/playlists.json"
 
@@ -27,54 +27,84 @@ def _save(playlists):
     )
 
 
-def _name_taken(playlists, name, exclude_id=None):
+def _name_taken(playlists, owner, name, exclude_id=None):
     return any(
-        p["name"].casefold() == name.casefold() and p["id"] != exclude_id
+        _owner_of(p) == owner
+        and p["name"].casefold() == name.casefold()
+        and p["id"] != exclude_id
         for p in playlists
     )
 
 
-def list_playlists():
-    with _storage_lock:
-        return _load()
-
-
-def save_playlist(name, track_ids):
-    name = (name or "").strip()
-    if not name:
-        raise ValueError("プレイリスト名を入力してください")
+def list_playlists(owner=None):
     with _storage_lock:
         pls = _load()
-        if _name_taken(pls, name):
+
+        if owner is not None:
+            owner = normalize_owner(owner)
+            pls = [p for p in pls if _owner_of(p) == owner]
+
+        return pls
+
+
+def save_playlist(name, track_ids, owner):
+    name = (name or "").strip()
+    owner = normalize_owner(owner)
+
+    if not owner:
+        raise ValueError("ユーザー名が指定されていません")
+    if not name:
+        raise ValueError("プレイリスト名を入力してください")
+
+    with _storage_lock:
+        pls = _load()
+
+        if _name_taken(pls, owner, name):
             raise ValueError("同じ名前のプレイリストがすでにあります")
-        pl = {"id": uuid.uuid4().hex[:8], "name": name, "track_ids": list(track_ids)}
+
+        pl = {
+            "id": uuid.uuid4().hex[:8],
+            "name": name,
+            "owner": owner,
+            "track_ids": list(track_ids),
+        }
         pls.append(pl)
         _save(pls)
         return pl
 
 
-def update_playlist(pid, name, track_ids):
+def update_playlist(pid, name, track_ids, owner):
     name = (name or "").strip()
+    owner = normalize_owner(owner)
+
     if not name:
         raise ValueError("プレイリスト名を入力してください")
+
     with _storage_lock:
         pls = _load()
+
         for p in pls:
-            if p["id"] == pid:
-                if _name_taken(pls, name, exclude_id=pid):
+            if p["id"] == pid and _owner_of(p) == owner:
+                if _name_taken(pls, owner, name, exclude_id=pid):
                     raise ValueError("同じ名前のプレイリストがすでにあります")
                 p["name"] = name
+                p["owner"] = owner
                 p["track_ids"] = list(track_ids)
                 _save(pls)
                 return p
+
         raise ValueError("プレイリストが見つかりません")
 
 
-def delete_playlist(pid):
+def delete_playlist(pid, owner):
+    owner = normalize_owner(owner)
+
     with _storage_lock:
         pls = _load()
-        new = [p for p in pls if p["id"] != pid]
+        new = [p for p in pls if not (p["id"] == pid and _owner_of(p) == owner)]
+
         if len(new) == len(pls):
             return False
+
         _save(new)
         return True
