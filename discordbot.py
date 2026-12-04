@@ -3563,12 +3563,13 @@ def get_music_state(guild_id):
 
 async def resolve_target(ctx, query):
     """曲/プレイリストを部分一致込みで1つに特定する。特定できなければ案内を送って None"""
+    owner = ctx.author.name  # Discordのユーザー名で、その人の曲・プレイリストだけを対象にする
 
     tracks, playlists = await asyncio.gather(
-        asyncio.to_thread(list_audio),
-        asyncio.to_thread(list_playlists),
+        asyncio.to_thread(list_audio, owner),
+        asyncio.to_thread(list_playlists, owner),
     )
-
+    
     items = [("track", t) for t in tracks] + [("playlist", p) for p in playlists]
     hit, cands = find_one(query, items, lambda x: x[1]["name"])
 
