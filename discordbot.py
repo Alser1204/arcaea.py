@@ -3734,14 +3734,24 @@ async def start_playback(ctx, query, loop_enabled):
 
     await run_player(ctx, state, voice_client, tracks, loop_enabled)
 
+@bot.command(name="mhelp")
+async def mhelp(ctx):
+    await ctx.send("""\
+        - !mplay
+        - !mloop
+        - !mstop
+        - !mvol
+        - !mtest
+        - !mlink
+    """)
 
-@bot.command(name="mplay")
+@bot.command(aliases=["mp"])
 async def mplay(ctx, *, query: str):
     """曲またはプレイリストを1回再生（部分一致可）"""
     await start_playback(ctx, query, loop_enabled=False)
 
 
-@bot.command(name="mloop")
+@bot.command(aliases=["ml"])
 async def mloop(ctx, *, query: str = None):
     """曲/プレイリストをループ再生。引数なしなら再生中のループを切り替え"""
 
@@ -3762,7 +3772,7 @@ async def mloop(ctx, *, query: str = None):
     await start_playback(ctx, query, loop_enabled=True)
 
 
-@bot.command(name="mstop")
+@bot.command(aliases=["ms"])
 async def mstop(ctx):
     """再生を停止する"""
 
@@ -3836,6 +3846,10 @@ async def mtest(ctx):
     await asyncio.sleep(5)
     if vc.is_connected():
         await vc.disconnect()
+
+@bot.command(name="mlink")
+async def mhelp(ctx):
+    await ctx.send("音声管理リンク: https://web--arcaea--cg42hk4kpbvr.code.run/")
 
 import logging
 for name in ("discord.voice_state", "discord.voice_client", "discord.player"):
