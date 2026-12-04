@@ -4,17 +4,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from audio_storage import upload_audio, list_audio, delete_audio, delete_audios
 
+from datetime import timedelta
+
 from flask import (
     Flask,
     request,
     redirect,
     url_for,
     render_template_string,
+    session,
 )
-from markupsafe import escape
 
+from audio_storage import (
+    upload_audio, list_audio, delete_audio, delete_audios, normalize_owner
+)
+
+
+from markupsafe import escape
 from audio_normalize import normalize_audio
-from audio_storage import upload_audio, list_audio, delete_audio, delete_audios
 from playlist_storage import (
     list_playlists,
     save_playlist,
@@ -23,6 +30,11 @@ from playlist_storage import (
 )
 
 app = Flask(__name__)
+app.permanent_session_lifetime = timedelta(days=365)
+
+def current_user():
+    return session.get("user", "")
+    
 app.secret_key = os.getenv("WEB_SECRET_KEY", "change-this-secret")
 
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
@@ -165,6 +177,12 @@ HTML = """
 <div class="wrap">
 
 <h1>音声管理</h1>
+<div style="text-align:center; margin-bottom:12px">
+    ユーザー: <strong>{{ user }}</strong>
+    <form action="/logout" method="post" style="display:inline">
+        <button type="submit" class="btn-sub btn-sm">切り替え</button>
+    </form>
+</div>
 
 {% if message %}
 <div class="message">
@@ -321,15 +339,55 @@ HTML = """
 </html>
 """
 
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>音声管理</title>
+    <style>
+        body { font-family: sans-serif; max-width: 420px; margin: 60px auto;
+               padding: 0 16px; background: #f5f5f5; }
+        .box { background: #fff; padding: 20px; border-radius: 12px; }
+        input, button { box-sizing: border-box; width: 100%; padding: 12px; margin: 8px 0; }
+        button { border: none; border-radius: 8px; background: #333;
+                 color: #fff; cursor: pointer; }
+        .hint { color: #666; font-size: 0.85em; }
+        .message { background: #e8eef7; padding: 12px; border-radius: 8px;
+                   margin-bottom: 12px; }
+    </style>
+</head>
+<body>
+<div class="box">
+    <h2>音声管理</h2>
+    {% if message %}<div class="message">{{ message|safe }}</div>{% endif %}
+    <form action="/login" method="post">
+        <input type="text" name="username" placeholder="Discordのユーザー名" required autofocus>
+        <p class="hint">
+            Discordのプロフィールにある「ユーザー名」（@の後ろ）を入力してください。
+            Discordで !mplay を使うときも、このユーザー名の曲が対象になります。
+        </p>
+        <button type="submit">開く</button>
+    </form>
+</div>
+</body>
+</html>
+"""
 
 @app.route("/")
 def index():
-    tracks = list_audio()
+    user = current_user()
     message = request.args.get("message", "")
+
+    if not user:
+        return render_template_string(LOGIN_HTML, message=message)
+
+    tracks = list_audio(user)
     by_id = {t["id"]: t for t in tracks}
 
     playlists = []
-    for p in list_playlists():
+    for p in list_playlists(user):
         names = [by_id[i]["name"] for i in p["track_ids"] if i in by_id]
         playlists.append({
             **p,
@@ -342,12 +400,30 @@ def index():
 
     return render_template_string(
         HTML,
+        user=user,
         tracks=tracks,
         playlists=playlists,
         edit_pl=edit_pl,
         message=message
     )
 
+
+@app.route("/login", methods=["POST"])
+def login():
+    user = normalize_owner(request.form.get("username", ""))
+
+    if not user:
+        return redirect(url_for("index", message="ユーザー名を入力してください。"))
+
+    session.permanent = True
+    session["user"] = user
+    return redirect(url_for("index"))
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.pop("user", None)
+    return redirect(url_for("index"))
 
 NORMALIZE_ENABLED = False  # True にすると、アップロード時に音量を揃える
 
@@ -366,6 +442,9 @@ def _normalize_safe(file_data, filename):
 
 @app.route("/upload", methods=["POST"])
 def upload():
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
     uploaded_files = [
         f for f in request.files.getlist("audio_file") if f.filename
     ]
@@ -416,7 +495,8 @@ def upload():
                 upload_audio(
                     file_data=data,
                     filename=new_filename,
-                    track_name=name
+                    track_name=name,
+                    owner=user,
                 )
                 success_count += 1
 
@@ -443,17 +523,24 @@ def upload():
 
 @app.route("/delete/<track_id>", methods=["POST"])
 def delete(track_id):
-    delete_audio(track_id)
+    user = current_user()
+    if user:
+        delete_audio(track_id, owner=user)
     return redirect(url_for("index"))
+
 
 @app.route("/delete_selected", methods=["POST"])
 def delete_selected():
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
+
     ids = request.form.getlist("track_ids")
 
     if not ids:
         return redirect(url_for("index", message="削除する曲が選択されていません。"))
 
-    deleted, failed = delete_audios(ids)
+    deleted, failed = delete_audios(ids, owner=user)
     message = f"{deleted}件削除しました。"
 
     if failed:
@@ -464,8 +551,12 @@ def delete_selected():
 
 @app.route("/delete_all", methods=["POST"])
 def delete_all():
-    ids = [t["id"] for t in list_audio()]
-    deleted, failed = delete_audios(ids)
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
+
+    ids = [t["id"] for t in list_audio(user)]
+    deleted, failed = delete_audios(ids, owner=user)
     message = f"{deleted}件すべて削除しました。"
 
     if failed:
@@ -476,16 +567,20 @@ def delete_all():
 
 @app.route("/playlist/save", methods=["POST"])
 def playlist_save():
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
+
     pid = request.form.get("pid", "").strip()
     name = request.form.get("playlist_name", "")
     track_ids = request.form.getlist("track_ids")
 
     try:
         if pid:
-            update_playlist(pid, name, track_ids)
+            update_playlist(pid, name, track_ids, user)
             message = "プレイリストを更新しました。"
         else:
-            save_playlist(name, track_ids)
+            save_playlist(name, track_ids, user)
             message = "プレイリストを作成しました。"
 
     except ValueError as e:
@@ -500,7 +595,9 @@ def playlist_save():
 
 @app.route("/playlist/delete/<pid>", methods=["POST"])
 def playlist_delete(pid):
-    delete_playlist(pid)
+    user = current_user()
+    if user:
+        delete_playlist(pid, user)
     return redirect(url_for("index"))
 
 
