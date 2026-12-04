@@ -3537,8 +3537,8 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
-BASE_VOLUME = 0.1        # !mvol 100 のときの実際の音量
-MAX_VOL_PERCENT = 300    # !mvol の上限（300% = 実音量0.3）
+BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
+MAX_VOL_PERCENT = 300    # !mvol の上限（300% = BASE_VOLUME*3）
 
 
 class MusicState:
