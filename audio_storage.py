@@ -245,6 +245,35 @@ def delete_audio(track_id):
 
         return True
 
+def delete_audios(track_ids):
+    """複数の音声をまとめて削除し、(削除件数, 失敗件数) を返す"""
+
+    with _storage_lock:
+        cleanup_expired()
+
+        data = _load_metadata()
+        deleted = 0
+        failed = 0
+
+        for track_id in list(track_ids):
+            track = data["tracks"].get(track_id)
+
+            if track is None:
+                continue
+
+            try:
+                s3.delete_object(Bucket=BUCKET, Key=track["key"])
+            except Exception:
+                failed += 1
+                continue
+
+            del data["tracks"][track_id]
+            deleted += 1
+
+        if deleted:
+            _save_metadata(data)
+
+        return deleted, failed
 
 # =========================
 # 音声ダウンロード
