@@ -1,4 +1,3 @@
-
 import os
 import uuid
 import json
@@ -22,8 +21,13 @@ R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
 R2_BUCKET_NAME = os.getenv("R2_BUCKET_NAME")
 R2_ENDPOINT = os.getenv("R2_ENDPOINT")
 
-MAX_AUDIO_FILES = 50
-AUDIO_EXPIRE_HOURS = 24
+MAX_AUDIO_FILES = 50  # 1ユーザーあたりの上限
+
+# 自動削除までの時間。0以下なら自動削除しない（既定）
+AUDIO_EXPIRE_HOURS = int(os.getenv("AUDIO_EXPIRE_HOURS", "0"))
+
+# owner を持たない古いデータを、このユーザーのものとして扱う（空なら誰にも見えない）
+LEGACY_OWNER = os.getenv("LEGACY_OWNER", "").strip().casefold()
 
 METADATA_KEY = "data/metadata.json"
 
@@ -44,6 +48,20 @@ s3 = boto3.client(
 )
 
 BUCKET = R2_BUCKET_NAME
+
+
+# =========================
+# ユーザー名の扱い
+# =========================
+
+def normalize_owner(name):
+    """ユーザー名を比較用に正規化する（前後の空白除去・大文字小文字無視）"""
+    return (name or "").strip().casefold()
+
+
+def _owner_of(item):
+    """曲・プレイリストの持ち主。未設定なら LEGACY_OWNER"""
+    return item.get("owner") or LEGACY_OWNER
 
 
 # =========================
@@ -94,7 +112,10 @@ def _save_metadata(data):
 # =========================
 
 def cleanup_expired():
-    """アップロードから24時間経過した音声を削除"""
+    """アップロードから一定時間が経過した音声を削除（AUDIO_EXPIRE_HOURS<=0 なら何もしない）"""
+
+    if AUDIO_EXPIRE_HOURS <= 0:
+        return 0
 
     with _storage_lock:
         data = _load_metadata()
@@ -128,17 +149,23 @@ def cleanup_expired():
 # 音声アップロード
 # =========================
 
-def upload_audio(file_data, filename, track_name):
+def upload_audio(file_data, filename, track_name, owner):
     """
     音声ファイルをR2にアップロードする
 
     file_data: bytes
     filename: 元のファイル名
     track_name: 登録する曲名
+    owner: 持ち主のユーザー名
     """
 
     if not file_data:
         raise ValueError("ファイルが空です")
+
+    owner = normalize_owner(owner)
+
+    if not owner:
+        raise ValueError("ユーザー名が指定されていません")
 
     track_name = track_name.strip()
 
@@ -152,11 +179,15 @@ def upload_audio(file_data, filename, track_name):
         data = _load_metadata()
         tracks = data["tracks"]
 
-        if len(tracks) >= MAX_AUDIO_FILES:
-            raise ValueError("登録できる音声ファイルは最大50件です")
+        mine = [t for t in tracks.values() if _owner_of(t) == owner]
 
-        # 曲名の重複を防止
-        for track in tracks.values():
+        if len(mine) >= MAX_AUDIO_FILES:
+            raise ValueError(
+                f"登録できる音声ファイルは1人あたり最大{MAX_AUDIO_FILES}件です"
+            )
+
+        # 曲名の重複を防止（同じユーザー内のみ）
+        for track in mine:
             if track["name"].casefold() == track_name.casefold():
                 raise ValueError("同じ曲名がすでに登録されています")
 
@@ -184,6 +215,7 @@ def upload_audio(file_data, filename, track_name):
             "filename": filename,
             "key": key,
             "size": len(file_data),
+            "owner": owner,
             "uploaded_at": datetime.now(timezone.utc).isoformat()
         }
 
@@ -203,26 +235,28 @@ def upload_audio(file_data, filename, track_name):
 # 音声一覧
 # =========================
 
-def list_audio():
-    """登録済み音声の一覧を取得"""
+def list_audio(owner=None):
+    """登録済み音声の一覧を取得。owner を指定するとそのユーザーの分だけ返す"""
 
     with _storage_lock:
         cleanup_expired()
 
         data = _load_metadata()
+        tracks = list(data["tracks"].values())
 
-        return sorted(
-            data["tracks"].values(),
-            key=lambda x: x["uploaded_at"]
-        )
+        if owner is not None:
+            owner = normalize_owner(owner)
+            tracks = [t for t in tracks if _owner_of(t) == owner]
+
+        return sorted(tracks, key=lambda x: x["uploaded_at"])
 
 
 # =========================
 # 音声削除
 # =========================
 
-def delete_audio(track_id):
-    """IDを指定して音声を削除"""
+def delete_audio(track_id, owner=None):
+    """IDを指定して音声を削除。owner を指定すると、そのユーザーの曲だけ削除できる"""
 
     with _storage_lock:
         cleanup_expired()
@@ -232,6 +266,9 @@ def delete_audio(track_id):
         track = data["tracks"].get(track_id)
 
         if track is None:
+            return False
+
+        if owner is not None and _owner_of(track) != normalize_owner(owner):
             return False
 
         s3.delete_object(
@@ -245,7 +282,8 @@ def delete_audio(track_id):
 
         return True
 
-def delete_audios(track_ids):
+
+def delete_audios(track_ids, owner=None):
     """複数の音声をまとめて削除し、(削除件数, 失敗件数) を返す"""
 
     with _storage_lock:
@@ -261,6 +299,9 @@ def delete_audios(track_ids):
             if track is None:
                 continue
 
+            if owner is not None and _owner_of(track) != normalize_owner(owner):
+                continue
+
             try:
                 s3.delete_object(Bucket=BUCKET, Key=track["key"])
             except Exception:
@@ -274,6 +315,7 @@ def delete_audios(track_ids):
             _save_metadata(data)
 
         return deleted, failed
+
 
 # =========================
 # 音声ダウンロード
