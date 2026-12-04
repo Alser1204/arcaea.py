@@ -3537,7 +3537,8 @@ async def shiritori_end(ctx):
         await ctx.send("進行中のしりとりはありません")
 
 
-DEFAULT_VOLUME = 0.1  # 初期音量（0.0〜1.0）。ここを変えると再起動後の初期値が変わる
+BASE_VOLUME = 0.1        # !mvol 100 のときの実際の音量
+MAX_VOL_PERCENT = 300    # !mvol の上限（300% = 実音量0.3）
 
 
 class MusicState:
@@ -3545,8 +3546,12 @@ class MusicState:
         self.running = False
         self.loop = False
         self.stop = False
-        self.volume = DEFAULT_VOLUME
-        self.source = None  # 再生中の音源（再生中に音量を変えるため）
+        self.volume_percent = 100   # 標準 = 100%
+        self.source = None
+
+    @property
+    def volume(self):
+        return BASE_VOLUME * self.volume_percent / 100
 
 
 _music_states = {}
@@ -3776,16 +3781,16 @@ async def mstop(ctx):
 
 @bot.command(name="mvol")
 async def mvol(ctx, percent: int = None):
-    """音量を設定する（0〜100）。引数なしで現在の音量を表示"""
+    """音量を設定する（標準=100）。引数なしで現在の音量を表示"""
 
     state = get_music_state(ctx.guild.id)
 
     if percent is None:
-        await ctx.send(f"🔈 現在の音量: {round(state.volume * 100)}%")
+        await ctx.send(f"🔈 現在の音量: {state.volume_percent}%（標準=100%）")
         return
 
-    percent = max(0, min(100, percent))
-    state.volume = percent / 100
+    percent = max(0, min(MAX_VOL_PERCENT, percent))
+    state.volume_percent = percent
 
     # 再生中なら即座に反映
     if state.source is not None:
