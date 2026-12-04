@@ -3737,12 +3737,12 @@ async def start_playback(ctx, query, loop_enabled):
 @bot.command(name="mhelp")
 async def mhelp(ctx):
     await ctx.send("""\
-- !mplay
-- !mloop
-- !mstop
-- !mvol
-- !mtest
-- !mlink""")
+- !mplay: 保存した楽曲の再生
+- !mloop: 保存した楽曲のループ再生
+- !mstop: 楽曲の停止
+- !mvol: 楽曲のボリューム調整
+- !mtest: 音声テスト
+- !mlink: 楽曲追加用リンク""")
 
 @bot.command(aliases=["mp"])
 async def mplay(ctx, *, query: str):
