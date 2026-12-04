@@ -2,6 +2,7 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from audio_storage import upload_audio, list_audio, delete_audio, delete_audios
 
 from flask import (
     Flask,
@@ -13,7 +14,7 @@ from flask import (
 from markupsafe import escape
 
 from audio_normalize import normalize_audio
-from audio_storage import upload_audio, list_audio, delete_audio
+from audio_storage import upload_audio, list_audio, delete_audio, delete_audios
 from playlist_storage import (
     list_playlists,
     save_playlist,
@@ -202,6 +203,17 @@ HTML = """
     <div class="box a-tracks">
         <h2>登録済み音声 ({{ tracks|length }}/50)</h2>
         <input type="text" id="filter" placeholder="曲名で絞り込み">
+        <div class="toolbar">
+            <button type="button" class="btn-sub btn-sm" onclick="setAll(true)">すべて選択</button>
+            <button type="button" class="btn-sub btn-sm" onclick="setAll(false)">選択解除</button>
+            <button type="submit" form="plform" formaction="/delete_selected" formnovalidate
+                    class="delete btn-sm"
+                    onclick="return confirm('チェックした曲を削除しますか？')">選択削除</button>
+        </div>
+        <form action="/delete_all" method="post" style="margin:0 0 6px"
+              onsubmit="return confirm('登録済みの音声をすべて削除します。よろしいですか？')">
+            <button type="submit" class="delete btn-sm">全件削除</button>
+        </form>
         <div class="scroll" id="tracklist">
             {% for track in tracks %}
             <div class="item" data-name="{{ track.name|lower }}">
@@ -433,6 +445,33 @@ def upload():
 def delete(track_id):
     delete_audio(track_id)
     return redirect(url_for("index"))
+
+@app.route("/delete_selected", methods=["POST"])
+def delete_selected():
+    ids = request.form.getlist("track_ids")
+
+    if not ids:
+        return redirect(url_for("index", message="削除する曲が選択されていません。"))
+
+    deleted, failed = delete_audios(ids)
+    message = f"{deleted}件削除しました。"
+
+    if failed:
+        message += f"（{failed}件は削除に失敗しました）"
+
+    return redirect(url_for("index", message=message))
+
+
+@app.route("/delete_all", methods=["POST"])
+def delete_all():
+    ids = [t["id"] for t in list_audio()]
+    deleted, failed = delete_audios(ids)
+    message = f"{deleted}件すべて削除しました。"
+
+    if failed:
+        message = f"{deleted}件削除しました（{failed}件は失敗）。"
+
+    return redirect(url_for("index", message=message))
 
 
 @app.route("/playlist/save", methods=["POST"])
