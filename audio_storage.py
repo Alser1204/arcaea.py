@@ -369,3 +369,10 @@ def rename_audio(track_id, new_name, owner):
         track["name"] = new_name
         _save_metadata(data)
         return track
+
+def list_owners():
+    """曲を登録しているユーザー名の集合"""
+
+    with _storage_lock:
+        data = _load_metadata()
+        return {_owner_of(t) for t in data["tracks"].values()} - {""}
