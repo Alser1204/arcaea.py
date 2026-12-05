@@ -21,7 +21,7 @@ import csv
 import jaconv
 import boto3
 from web_server import start_web_server
-from audio_storage import upload_audio, list_audio, download_audio, normalize_owner, list_owners
+from audio_storage import list_audio, download_audio, normalize_owner, list_owners
 import tempfile
 from pathlib import Path
 import traceback
@@ -3541,13 +3541,21 @@ BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
 MAX_VOL_PERCENT = 300    # !mvol の上限（300% = BASE_VOLUME*3）
 
 
+BASE_VOLUME = 0.1        # !mvol 100 のときの実際の音量
+MAX_VOL_PERCENT = 300    # !mvol の上限
+MAX_QUEUE = 50           # キューに入れられる上限
+
+
 class MusicState:
     def __init__(self):
         self.running = False
-        self.loop = False
         self.stop = False
+        self.skipped = False
         self.volume_percent = 100   # 標準 = 100%
-        self.source = None
+        self.source = None          # 再生中の音源（再生中に音量を変えるため）
+        self.current = None         # 再生中のエントリ
+        self.current_track = None   # 再生中の曲
+        self.queue = []             # 待機中のエントリ
 
     @property
     def volume(self):
@@ -3563,7 +3571,8 @@ def get_music_state(guild_id):
 
 async def resolve_target(ctx, query):
     """曲/プレイリストを部分一致込みで1つに特定する。特定できなければ案内を送って None"""
-    owner = normalize_owner(ctx.author.name)
+
+    owner = normalize_owner(ctx.author.name)  # 既定はコマンド実行者の曲
 
     # 「ユーザー名:曲名」の形なら、そのユーザーの曲・プレイリストを対象にする
     for sep in (":", "："):
@@ -3581,7 +3590,7 @@ async def resolve_target(ctx, query):
         asyncio.to_thread(list_audio, owner),
         asyncio.to_thread(list_playlists, owner),
     )
-    
+
     items = [("track", t) for t in tracks] + [("playlist", p) for p in playlists]
     hit, cands = find_one(query, items, lambda x: x[1]["name"])
 
@@ -3609,7 +3618,7 @@ async def resolve_target(ctx, query):
 
     if not seq:
         await ctx.send(
-            f"プレイリスト「{obj['name']}」に再生可能な曲がありません（期限切れの可能性）。"
+            f"プレイリスト「{obj['name']}」に再生可能な曲がありません。"
         )
         return None
 
@@ -3642,17 +3651,16 @@ async def play_file(voice_client, path, state):
         print(f"音声再生エラー: {error}")
 
 
-async def run_player(ctx, state, voice_client, tracks, loop_enabled):
+async def play_entry(ctx, state, voice_client, entry):
+    """キューの1エントリ（曲またはプレイリスト）を再生する"""
+
     cache = {}  # track id -> 一時ファイル（ループ時の再ダウンロードを避ける）
-    state.running = True
-    state.stop = False
-    state.loop = loop_enabled
 
     try:
         while True:
             played = 0
 
-            for track in tracks:
+            for track in entry["tracks"]:
                 if state.stop or not voice_client.is_connected():
                     return
 
@@ -3662,7 +3670,7 @@ async def run_player(ctx, state, voice_client, tracks, loop_enabled):
                     suffix = Path(track["filename"]).suffix or ".mp3"
                     fd, path = tempfile.mkstemp(suffix=suffix)
                     os.close(fd)
-                    cache[track["id"]] = path  # 失敗時も finally で削除される
+                    cache[track["id"]] = path
 
                     try:
                         await asyncio.to_thread(download_audio, track["id"], path)
@@ -3676,27 +3684,50 @@ async def run_player(ctx, state, voice_client, tracks, loop_enabled):
                             pass
                         continue
 
+                state.skipped = False
+                state.current_track = track
                 await play_file(voice_client, path, state)
                 played += 1
 
+                if state.skipped:
+                    state.skipped = False
+                    if len(entry["tracks"]) == 1:
+                        return  # 単曲（ループ中を含む）はエントリごと飛ばす
+
             # 1曲も再生できなかった周回があればループを打ち切る（無限ループ防止）
-            if not state.loop or state.stop or played == 0:
+            if not entry["loop"] or state.stop or played == 0:
                 return
 
-    except Exception:
-        print("再生処理エラー:", traceback.format_exc())
-        await ctx.send("音声の再生に失敗しました。")
-
     finally:
+        state.current_track = None
         for p in cache.values():
             try:
                 os.remove(p)
             except OSError:
                 pass
 
+
+async def run_player(ctx, state, voice_client):
+    """キューが空になるまで、エントリを順番に再生する"""
+
+    state.stop = False
+
+    try:
+        while state.queue and not state.stop and voice_client.is_connected():
+            entry = state.queue.pop(0)
+            state.current = entry
+            await play_entry(ctx, state, voice_client, entry)
+
+    except Exception:
+        print("再生処理エラー:", traceback.format_exc())
+        await ctx.send("音声の再生に失敗しました。")
+
+    finally:
         state.running = False
-        state.loop = False
+        state.current = None
+        state.current_track = None
         state.source = None
+        state.queue.clear()
 
         try:
             if voice_client.is_connected():
@@ -3711,9 +3742,15 @@ async def start_playback(ctx, query, loop_enabled):
         return
 
     state = get_music_state(ctx.guild.id)
+    voice_client = ctx.guild.voice_client
+    channel = ctx.author.voice.channel
 
-    if state.running:
-        await ctx.send("再生中です。`!mstop` で停止してからやり直してください。")
+    if state.running and voice_client is not None and voice_client.channel != channel:
+        await ctx.send("ボットは別のボイスチャンネルで再生中です。")
+        return
+
+    if state.running and len(state.queue) >= MAX_QUEUE:
+        await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}件）。")
         return
 
     target = await resolve_target(ctx, query)
@@ -3721,10 +3758,22 @@ async def start_playback(ctx, query, loop_enabled):
         return
 
     name, tracks, kind = target
+    entry = {"name": name, "tracks": tracks, "kind": kind, "loop": loop_enabled}
 
-    # ボイスチャンネルに接続
-    channel = ctx.author.voice.channel
-    voice_client = ctx.guild.voice_client
+    label = "プレイリスト" if kind == "playlist" else "曲"
+    loop_mark = " 🔁" if loop_enabled else ""
+
+    # 再生中（接続処理中を含む）なら、キューの末尾に追加する
+    if state.running:
+        state.queue.append(entry)
+        await ctx.send(
+            f"➕ キューの{len(state.queue)}番目に追加しました: {label}「{name}」{loop_mark}"
+        )
+        return
+
+    # 接続中に別の !mplay が来てもキューに入るよう、先に再生中フラグを立てる
+    state.running = True
+    state.queue.append(entry)
 
     try:
         if voice_client is None:
@@ -3732,6 +3781,8 @@ async def start_playback(ctx, query, loop_enabled):
         elif voice_client.channel != channel:
             await voice_client.move_to(channel)
     except Exception as e:
+        state.running = False
+        state.queue.clear()
         print("ボイスチャンネル接続エラー:")
         traceback.print_exc()
         await ctx.send(
@@ -3740,54 +3791,46 @@ async def start_playback(ctx, query, loop_enabled):
         )
         return
 
-    label = "プレイリスト" if kind == "playlist" else "曲"
-    mark = "🔁 " if loop_enabled else "🎵 "
-    await ctx.send(f"{mark}{label}「{name}」を再生します。")
+    await ctx.send(f"{'🔁' if loop_enabled else '🎵'} {label}「{name}」を再生します。")
 
-    await run_player(ctx, state, voice_client, tracks, loop_enabled)
+    await run_player(ctx, state, voice_client)
 
-@bot.command(name="mhelp")
-async def mhelp(ctx):
-    await ctx.send("""\
-- !mplay: 保存した楽曲の再生
-- !mloop: 保存した楽曲のループ再生
-- !mstop: 楽曲の停止
-- !mvol: 楽曲のボリューム調整
-- !mtest: 音声テスト
-- !mpause: 楽曲の一時停止
-- !mresume: 楽曲の一時停止解除
-- !mlink: 楽曲追加用リンク""")
 
-@bot.command(aliases=["mp"])
+# =========================
+# コマンド
+# =========================
+
+@bot.command(name="mplay")
 async def mplay(ctx, *, query: str):
-    """曲またはプレイリストを1回再生（部分一致可）"""
+    """曲またはプレイリストを再生（再生中ならキューに追加）。「ユーザー名:曲名」で他の人の曲も指定可"""
     await start_playback(ctx, query, loop_enabled=False)
 
 
-@bot.command(aliases=["ml"])
+@bot.command(name="mloop")
 async def mloop(ctx, *, query: str = None):
-    """曲/プレイリストをループ再生。引数なしなら再生中のループを切り替え"""
+    """曲/プレイリストをループ再生（再生中ならキューに追加）。引数なしなら再生中のループを切り替え"""
 
     if query is None:
         state = get_music_state(ctx.guild.id)
 
-        if not state.running:
+        if not state.running or state.current is None:
             await ctx.send("使い方: `!mloop 曲名またはプレイリスト名`")
             return
 
-        state.loop = not state.loop
+        entry = state.current
+        entry["loop"] = not entry["loop"]
         await ctx.send(
-            "🔁 ループ: ON" if state.loop
-            else "ループ: OFF（今の曲・周回が終わったら停止します）"
+            "🔁 ループ: ON" if entry["loop"]
+            else "ループ: OFF（今の曲・周回が終わったら次へ進みます）"
         )
         return
 
     await start_playback(ctx, query, loop_enabled=True)
 
 
-@bot.command(aliases=["ms"])
+@bot.command(name="mstop")
 async def mstop(ctx):
-    """再生を停止する"""
+    """再生を停止し、キューも空にする"""
 
     state = get_music_state(ctx.guild.id)
 
@@ -3796,6 +3839,7 @@ async def mstop(ctx):
         return
 
     state.stop = True
+    state.queue.clear()
 
     if ctx.voice_client:
         ctx.voice_client.stop()
@@ -3803,66 +3847,54 @@ async def mstop(ctx):
     await ctx.send("⏹ 停止しました。")
 
 
-@bot.command(name="mvol")
-async def mvol(ctx, percent: int = None):
-    """音量を設定する（標準=100）。引数なしで現在の音量を表示"""
+@bot.command(name="mskip")
+async def mskip(ctx):
+    """再生中の曲を飛ばして、次へ進む"""
+
+    state = get_music_state(ctx.guild.id)
+    vc = ctx.voice_client
+
+    if not state.running or vc is None or not (vc.is_playing() or vc.is_paused()):
+        await ctx.send("再生中の曲がありません。")
+        return
+
+    title = state.current_track["name"] if state.current_track else "再生中の曲"
+
+    state.skipped = True
+    vc.stop()
+
+    await ctx.send(f"⏭ スキップしました: {title}")
+
+
+@bot.command(name="mqueue")
+async def mqueue(ctx):
+    """再生中の曲と、待機中のキューを表示する"""
 
     state = get_music_state(ctx.guild.id)
 
-    if percent is None:
-        await ctx.send(f"🔈 現在の音量: {state.volume_percent}%（標準=100%）")
+    if not state.running:
+        await ctx.send("再生していません。")
         return
 
-    percent = max(0, min(MAX_VOL_PERCENT, percent))
-    state.volume_percent = percent
+    lines = []
 
-    # 再生中なら即座に反映
-    if state.source is not None:
-        state.source.volume = state.volume
+    if state.current is not None:
+        now = state.current_track["name"] if state.current_track else "…"
+        lines.append(f"▶ {state.current['name']}（再生中: {now}）")
 
-    await ctx.send(f"🔊 音量を {percent}% にしました。")
+    for i, e in enumerate(state.queue[:10], 1):
+        mark = "📃" if e["kind"] == "playlist" else "🎵"
+        loop = " 🔁" if e["loop"] else ""
+        lines.append(f"{i}. {mark} {e['name']}{loop}")
 
-@bot.command(name="mtest")
-async def mtest(ctx):
-    """FFmpegで生成した440Hzの音を3秒流す（診断用）"""
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.send("先にボイスチャンネルに参加してください。")
-        return
+    if len(state.queue) > 10:
+        lines.append(f"…ほか{len(state.queue) - 10}件")
 
-    channel = ctx.author.voice.channel
-    vc = ctx.guild.voice_client
+    if not state.queue:
+        lines.append("キューは空です。")
 
-    if vc is None:
-        vc = await channel.connect()
-    elif vc.channel != channel:
-        await vc.move_to(channel)
+    await ctx.send("\n".join(lines))
 
-    import shutil
-    from importlib.metadata import version, PackageNotFoundError
-
-    print("ffmpeg:", shutil.which("ffmpeg"))
-    print("opus loaded:", discord.opus.is_loaded())
-    print("discord.py:", discord.__version__)
-    for pkg in ("PyNaCl", "davey"):
-        try:
-            print(pkg, version(pkg))
-        except PackageNotFoundError:
-            print(pkg, "未インストール")
-
-    source = discord.FFmpegPCMAudio(
-        "sine=frequency=440:duration=3",
-        before_options="-f lavfi"
-    )
-    vc.play(source, after=lambda e: print("mtest終了:", e))
-    await ctx.send("🔊 テスト音を再生します（3秒）")
-
-    await asyncio.sleep(5)
-    if vc.is_connected():
-        await vc.disconnect()
-
-@bot.command(name="mlink")
-async def mhelp(ctx):
-    await ctx.send("音声管理リンク: https://web--arcaea--cg42hk4kpbvr.code.run/")
 
 @bot.command(name="mpause")
 async def mpause(ctx):
@@ -3891,6 +3923,42 @@ async def mresume(ctx):
 
     vc.resume()
     await ctx.send("▶ 再開します。")
+
+
+@bot.command(name="mvol")
+async def mvol(ctx, percent: int = None):
+    """音量を設定する（標準=100）。引数なしで現在の音量を表示"""
+
+    state = get_music_state(ctx.guild.id)
+
+    if percent is None:
+        await ctx.send(f"🔈 現在の音量: {state.volume_percent}%（標準=100%）")
+        return
+
+    percent = max(0, min(MAX_VOL_PERCENT, percent))
+    state.volume_percent = percent
+
+    # 再生中なら即座に反映
+    if state.source is not None:
+        state.source.volume = state.volume
+
+    await ctx.send(f"🔊 音量を {percent}% にしました。")
+
+@bot.command(name="mhelp")
+async def mhelp(ctx):
+    await ctx.send("""\
+- !mplay: 保存した楽曲の再生
+- !mloop: 保存した楽曲のループ再生
+- !mstop: 楽曲の停止
+- !mvol: 楽曲のボリューム調整
+- !mtest: 音声テスト
+- !mpause: 楽曲の一時停止
+- !mresume: 楽曲の一時停止解除
+- !mlink: 楽曲追加用リンク""")
+
+@bot.command(name="mlink")
+async def mhelp(ctx):
+    await ctx.send("音声管理リンク: https://web--arcaea--cg42hk4kpbvr.code.run/")
 
 import logging
 for name in ("discord.voice_state", "discord.voice_client", "discord.player"):
