@@ -169,6 +169,7 @@ HTML = """
             white-space: nowrap;
         }
         .empty { color: #666; margin: 4px 0; }
+        .toolbar { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
     </style>
 </head>
 <body>
@@ -344,6 +345,15 @@ HTML = """
     function updateCount() {
         document.getElementById("selcount").textContent =
             document.querySelectorAll(".trk:checked").length;
+    }
+    // 表示中の曲を一括で選択/解除（絞り込みで隠れている曲は対象外）
+    function setAll(v) {
+        document.querySelectorAll("#tracklist .item").forEach(el => {
+            if (el.style.display !== "none") {
+                el.querySelector(".trk").checked = v;
+            }
+        });
+        updateCount();
     }
     function askName(form) {
         const n = prompt("新しい曲名", form.dataset.name);
