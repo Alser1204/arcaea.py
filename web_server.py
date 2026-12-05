@@ -2,9 +2,8 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from audio_storage import upload_audio, list_audio, delete_audio, delete_audios, rename_audio
 from datetime import timedelta
-
+from audio_import import fetch_audio
 from flask import (
     Flask,
     request,
@@ -15,7 +14,7 @@ from flask import (
 )
 
 from audio_storage import (
-    upload_audio, list_audio, delete_audio, delete_audios, normalize_owner
+    upload_audio, list_audio, delete_audio, delete_audios, rename_audio, normalize_owner
 )
 
 
@@ -213,6 +212,17 @@ HTML = """
                 </p>
                 <button class="btn-block" type="submit">アップロード</button>
             </form>
+        </details>
+        <details style="margin-top:10px">
+            <summary>URLから取り込み</summary>
+            <form action="/import_url" method="post">
+                <input type="text" name="url" placeholder="https://..." required>
+                <input type="text" name="title" placeholder="曲名（空欄なら動画タイトル）">
+                <button class="btn-block" type="submit">取り込み</button>
+            </form>
+            {% for j in jobs %}
+            <p class="hint">{{ j.status }}: {{ j.detail or j.url }}</p>
+            {% endfor %}
         </details>
     </div>
 
@@ -414,6 +424,7 @@ def index():
         tracks=tracks,
         playlists=playlists,
         edit_pl=edit_pl,
+        jobs=import_jobs.get(user, []),
         message=message
     )
 
@@ -623,6 +634,53 @@ def rename(track_id):
         message = str(escape(str(e)))
 
     return redirect(url_for("index", message=message))
+
+import_jobs = {}                      # ユーザー名 -> 直近の取り込み状況（メモリ上）
+_import_sem = threading.Semaphore(1)  # 同時に1件だけ
+
+
+def _run_import(user, url, title):
+    job = {"url": url, "status": "待機中", "detail": ""}
+    jobs = import_jobs.setdefault(user, [])
+    jobs.append(job)
+    del jobs[:-5]
+
+    with _import_sem:
+        job["status"] = "処理中"
+        try:
+            data, filename, auto_title = fetch_audio(url)
+            data, filename = _normalize_safe(data, filename)
+            track = upload_audio(
+                data, filename, (title or auto_title)[:100], owner=user
+            )
+            job.update(status="完了", detail=track["name"])
+        except ValueError as e:
+            job.update(status="失敗", detail=str(e))
+        except Exception:
+            app.logger.exception("URLからの取り込みに失敗しました")
+            job.update(status="失敗", detail="取り込みに失敗しました")
+
+
+@app.route("/import_url", methods=["POST"])
+def import_url():
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
+
+    url = request.form.get("url", "").strip()
+    title = request.form.get("title", "").strip()
+
+    if not url:
+        return redirect(url_for("index", message="URLを入力してください。"))
+
+    threading.Thread(
+        target=_run_import, args=(user, url, title), daemon=True
+    ).start()
+
+    return redirect(url_for(
+        "index",
+        message="取り込みを開始しました。完了すると一覧に追加されます（ページを更新して確認）。"
+    ))
 
 def run_web_server():
     app.run(
