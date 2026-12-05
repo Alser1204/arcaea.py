@@ -3541,7 +3541,7 @@ BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
 MAX_VOL_PERCENT = 300    # !mvol の上限（300% = BASE_VOLUME*3）
 
 
-BASE_VOLUME = 0.1        # !mvol 100 のときの実際の音量
+BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
 MAX_VOL_PERCENT = 300    # !mvol の上限
 MAX_QUEUE = 50           # キューに入れられる上限
 
@@ -3952,8 +3952,9 @@ async def mhelp(ctx):
 - !mstop: 楽曲の停止
 - !mvol: 楽曲のボリューム調整
 - !mtest: 音声テスト
-- !mpause: 楽曲の一時停止
-- !mresume: 楽曲の一時停止解除
+- !mpause/!mresume: 楽曲の一時停止/再生
+- !mskip: 再生中の楽曲を飛ばす
+- !mqueue: 再生中の楽曲とキューを表示
 - !mlink: 楽曲追加用リンク""")
 
 @bot.command(name="mlink")
