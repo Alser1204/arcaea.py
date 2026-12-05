@@ -341,3 +341,31 @@ def download_audio(track_id, destination):
         )
 
         return track
+
+def rename_audio(track_id, new_name, owner):
+    """曲名を変更する（同じユーザー内で重複不可）"""
+
+    new_name = (new_name or "").strip()
+    owner = normalize_owner(owner)
+
+    if not new_name:
+        raise ValueError("曲名を入力してください")
+
+    with _storage_lock:
+        data = _load_metadata()
+        track = data["tracks"].get(track_id)
+
+        if track is None or _owner_of(track) != owner:
+            raise ValueError("曲が見つかりません")
+
+        for t in data["tracks"].values():
+            if (
+                t["id"] != track_id
+                and _owner_of(t) == owner
+                and t["name"].casefold() == new_name.casefold()
+            ):
+                raise ValueError("同じ曲名がすでに登録されています")
+
+        track["name"] = new_name
+        _save_metadata(data)
+        return track
