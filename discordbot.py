@@ -21,7 +21,7 @@ import csv
 import jaconv
 import boto3
 from web_server import start_web_server
-from audio_storage import upload_audio, list_audio, download_audio
+from audio_storage import upload_audio, list_audio, download_audio, normalize_owner, list_owners
 import tempfile
 from pathlib import Path
 import traceback
@@ -3563,7 +3563,19 @@ def get_music_state(guild_id):
 
 async def resolve_target(ctx, query):
     """曲/プレイリストを部分一致込みで1つに特定する。特定できなければ案内を送って None"""
-    owner = ctx.author.name  # Discordのユーザー名で、その人の曲・プレイリストだけを対象にする
+    owner = normalize_owner(ctx.author.name)
+
+    # 「ユーザー名:曲名」の形なら、そのユーザーの曲・プレイリストを対象にする
+    for sep in (":", "："):
+        if sep in query:
+            head, _, rest = query.partition(sep)
+            head = normalize_owner(head)
+
+            if head and rest.strip():
+                known = await asyncio.to_thread(list_owners)
+                if head in known:
+                    owner, query = head, rest.strip()
+                    break
 
     tracks, playlists = await asyncio.gather(
         asyncio.to_thread(list_audio, owner),
