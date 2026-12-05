@@ -2,8 +2,7 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from audio_storage import upload_audio, list_audio, delete_audio, delete_audios
-
+from audio_storage import upload_audio, list_audio, delete_audio, delete_audios, rename_audio
 from datetime import timedelta
 
 from flask import (
@@ -249,6 +248,11 @@ HTML = """
                         <div class="item-sub">{{ track.filename }}</div>
                     </span>
                 </label>
+                <form action="/rename/{{ track.id }}" method="post"
+                      data-name="{{ track.name }}" onsubmit="return askName(this)">
+                    <input type="hidden" name="new_name">
+                    <button class="btn-sub btn-sm" type="submit">名前変更</button>
+                </form>
                 <form action="/delete/{{ track.id }}" method="post"
                       onsubmit="return confirm('削除しますか？')">
                     <button class="delete btn-sm" type="submit">削除</button>
@@ -330,6 +334,12 @@ HTML = """
     function updateCount() {
         document.getElementById("selcount").textContent =
             document.querySelectorAll(".trk:checked").length;
+    }
+    function askName(form) {
+        const n = prompt("新しい曲名", form.dataset.name);
+        if (n === null) return false;
+        form.new_name.value = n;
+        return true;
     }
     document.querySelectorAll(".trk").forEach(c => c.addEventListener("change", updateCount));
     updateCount();
@@ -600,6 +610,19 @@ def playlist_delete(pid):
         delete_playlist(pid, user)
     return redirect(url_for("index"))
 
+@app.route("/rename/<track_id>", methods=["POST"])
+def rename(track_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("index"))
+
+    try:
+        rename_audio(track_id, request.form.get("new_name", ""), user)
+        message = "曲名を変更しました。"
+    except ValueError as e:
+        message = str(escape(str(e)))
+
+    return redirect(url_for("index", message=message))
 
 def run_web_server():
     app.run(
