@@ -3742,6 +3742,8 @@ async def mhelp(ctx):
 - !mstop: 楽曲の停止
 - !mvol: 楽曲のボリューム調整
 - !mtest: 音声テスト
+- !mpause: 楽曲の一時停止
+- !mresume: 楽曲の一時停止解除
 - !mlink: 楽曲追加用リンク""")
 
 @bot.command(aliases=["mp"])
@@ -3849,6 +3851,34 @@ async def mtest(ctx):
 @bot.command(name="mlink")
 async def mhelp(ctx):
     await ctx.send("音声管理リンク: https://web--arcaea--cg42hk4kpbvr.code.run/")
+
+@bot.command(name="mpause")
+async def mpause(ctx):
+    """再生を一時停止する"""
+
+    state = get_music_state(ctx.guild.id)
+    vc = ctx.voice_client
+
+    if not state.running or vc is None or not vc.is_playing():
+        await ctx.send("再生中ではありません。")
+        return
+
+    vc.pause()
+    await ctx.send("⏸ 一時停止しました。`!mresume` で再開します。")
+
+
+@bot.command(name="mresume")
+async def mresume(ctx):
+    """一時停止を解除する"""
+
+    vc = ctx.voice_client
+
+    if vc is None or not vc.is_paused():
+        await ctx.send("一時停止中ではありません。")
+        return
+
+    vc.resume()
+    await ctx.send("▶ 再開します。")
 
 import logging
 for name in ("discord.voice_state", "discord.voice_client", "discord.player"):
