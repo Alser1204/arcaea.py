@@ -3736,9 +3736,16 @@ async def run_player(ctx, state, voice_client):
             print(f"切断処理エラー: {e}")
 
 
-async def start_playback(ctx, query, loop_enabled):
+def _safe(text):
+    """メンション・装飾が働かないようにする"""
+    return discord.utils.escape_mentions(escape_markdown(str(text)))
+
+
+async def play_or_enqueue(ctx, entry):
+    """エントリを再生する。すでに再生中なら、キューの末尾に追加する"""
+
     if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.send("先にボイスチャンネルに参加してください。")
+        await ctx.send("ボイスチャンネルに参加していないため、再生・キュー追加は行いませんでした。")
         return
 
     state = get_music_state(ctx.guild.id)
@@ -3753,15 +3760,9 @@ async def start_playback(ctx, query, loop_enabled):
         await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}件）。")
         return
 
-    target = await resolve_target(ctx, query)
-    if target is None:
-        return
-
-    name, tracks, kind = target
-    entry = {"name": name, "tracks": tracks, "kind": kind, "loop": loop_enabled}
-
-    label = "プレイリスト" if kind == "playlist" else "曲"
-    loop_mark = " 🔁" if loop_enabled else ""
+    label = "プレイリスト" if entry["kind"] == "playlist" else "曲"
+    loop_mark = " 🔁" if entry["loop"] else ""
+    name = _safe(entry["name"])
 
     # 再生中（接続処理中を含む）なら、キューの末尾に追加する
     if state.running:
@@ -3791,9 +3792,24 @@ async def start_playback(ctx, query, loop_enabled):
         )
         return
 
-    await ctx.send(f"{'🔁' if loop_enabled else '🎵'} {label}「{name}」を再生します。")
+    await ctx.send(f"{'🔁' if entry['loop'] else '🎵'} {label}「{name}」を再生します。")
 
     await run_player(ctx, state, voice_client)
+
+
+async def start_playback(ctx, query, loop_enabled):
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("先にボイスチャンネルに参加してください。")
+        return
+
+    target = await resolve_target(ctx, query)
+    if target is None:
+        return
+
+    name, tracks, kind = target
+    entry = {"name": name, "tracks": tracks, "kind": kind, "loop": loop_enabled}
+
+    await play_or_enqueue(ctx, entry)
 
 
 # =========================
