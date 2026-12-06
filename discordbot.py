@@ -20,14 +20,17 @@ from discord.utils import escape_markdown
 import csv
 import jaconv
 import boto3
-from web_server import start_web_server
-from audio_storage import list_audio, download_audio, normalize_owner, list_owners
+from web_server import start_web_server, _normalize_safe
+from audio_storage import (
+    upload_audio, list_audio, download_audio, normalize_owner, list_owners
+)
+from audio_import import fetch_audio
 import tempfile
 from pathlib import Path
 import traceback
 from playlist_storage import list_playlists
 from matching import find_one
-
+from urllib.parse import urlparse
 import logging
 
 voice_logger = logging.getLogger("discord.voice_client")
@@ -3816,13 +3819,13 @@ async def start_playback(ctx, query, loop_enabled):
 # コマンド
 # =========================
 
-@bot.command(name="mplay")
+@bot.command(aliases=["mp"])
 async def mplay(ctx, *, query: str):
     """曲またはプレイリストを再生（再生中ならキューに追加）。「ユーザー名:曲名」で他の人の曲も指定可"""
     await start_playback(ctx, query, loop_enabled=False)
 
 
-@bot.command(name="mloop")
+@bot.command(aliases=["ml"])
 async def mloop(ctx, *, query: str = None):
     """曲/プレイリストをループ再生（再生中ならキューに追加）。引数なしなら再生中のループを切り替え"""
 
@@ -3863,7 +3866,7 @@ async def mstop(ctx):
     await ctx.send("⏹ 停止しました。")
 
 
-@bot.command(name="mskip")
+@bot.command(aliases=["ms"])
 async def mskip(ctx):
     """再生中の曲を飛ばして、次へ進む"""
 
@@ -3882,7 +3885,7 @@ async def mskip(ctx):
     await ctx.send(f"⏭ スキップしました: {title}")
 
 
-@bot.command(name="mqueue")
+@bot.command(naliases=["mq"])
 async def mqueue(ctx):
     """再生中の曲と、待機中のキューを表示する"""
 
@@ -3941,7 +3944,7 @@ async def mresume(ctx):
     await ctx.send("▶ 再開します。")
 
 
-@bot.command(name="mvol")
+@bot.command(aliases=["mv"])
 async def mvol(ctx, percent: int = None):
     """音量を設定する（標準=100）。引数なしで現在の音量を表示"""
 
@@ -3960,6 +3963,129 @@ async def mvol(ctx, percent: int = None):
 
     await ctx.send(f"🔊 音量を {percent}% にしました。")
 
+UPLOAD_ALLOWED_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com",
+    "music.youtube.com", "youtu.be",
+}
+
+_upload_lock = asyncio.Lock()  # 取り込みは同時に1件だけ
+
+
+@bot.command(aliases=["mu"])
+async def mupload(ctx, url: str, *, title: str = ""):
+    """YouTubeのURLから音声を登録し、そのままキューに追加する。例: !mupload URL [曲名]"""
+
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("先にボイスチャンネルに参加してください。")
+        return
+
+    url = url.strip("<>")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+
+    if parsed.scheme not in ("http", "https") or host not in UPLOAD_ALLOWED_HOSTS:
+        await ctx.send("YouTubeのURLを指定してください。")
+        return
+
+    state = get_music_state(ctx.guild.id)
+    if state.running and len(state.queue) >= MAX_QUEUE:
+        await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}件）。")
+        return
+
+    if _upload_lock.locked():
+        await ctx.send("他の取り込みが進行中です。順番に処理します。")
+
+    async with _upload_lock:
+        async with ctx.typing():
+            await ctx.send("⏬ 取り込み中です…")
+
+            try:
+                data, filename, auto_title = await asyncio.to_thread(fetch_audio, url)
+                data, filename = await asyncio.to_thread(_normalize_safe, data, filename)
+                track = await asyncio.to_thread(
+                    upload_audio,
+                    data,
+                    filename,
+                    (title.strip() or auto_title)[:100],
+                    ctx.author.name,
+                )
+
+            except ValueError as e:
+                msg = str(e)[:300]
+                if "同じ曲名" in msg:
+                    msg += "（`!mupload URL 別の曲名` のように、曲名を指定してください）"
+                await ctx.send(f"取り込みに失敗しました: {_safe(msg)}")
+                return
+
+            except Exception:
+                print("取り込みエラー:", traceback.format_exc())
+                await ctx.send("取り込みに失敗しました。")
+                return
+
+    await ctx.send(f"✅ 登録しました: {_safe(track['name'])}")
+
+    entry = {"name": track["name"], "tracks": [track], "kind": "track", "loop": False}
+    await play_or_enqueue(ctx, entry)
+
+
+async def send_chunks(ctx, lines, limit=1900):
+    """長い一覧を、Discordの文字数制限に収まるよう分割して送る"""
+
+    none = discord.AllowedMentions.none()
+    buf = ""
+
+    for line in lines:
+        if buf and len(buf) + len(line) + 1 > limit:
+            await ctx.send(buf, allowed_mentions=none)
+            buf = ""
+        buf += line + "\n"
+
+    if buf.strip():
+        await ctx.send(buf, allowed_mentions=none)
+
+
+@bot.command(aliases=["ml"])
+async def mlist(ctx, *, user: str = None):
+    """保存済みの曲とプレイリストを表示。引数なしは自分の分、ユーザー名を付けるとその人の分"""
+
+    owner = normalize_owner(user.lstrip("@")) if user else normalize_owner(ctx.author.name)
+
+    tracks, playlists = await asyncio.gather(
+        asyncio.to_thread(list_audio, owner),
+        asyncio.to_thread(list_playlists, owner),
+    )
+
+    if not tracks and not playlists:
+        owners = sorted(await asyncio.to_thread(list_owners))
+        hint = "、".join(owners) if owners else "（なし）"
+        await ctx.send(
+            f"「{_safe(owner)}」の登録はありません。\n登録のあるユーザー: {_safe(hint)}"
+        )
+        return
+
+    by_id = {t["id"]: t for t in tracks}
+
+    lines = [f"**{_safe(owner)}** の登録内容", "", f"🎵 曲（{len(tracks)}件）"]
+
+    if tracks:
+        for i, t in enumerate(tracks, 1):
+            lines.append(f"{i}. {_safe(t['name'])}")
+    else:
+        lines.append("（なし）")
+
+    lines += ["", f"📃 プレイリスト（{len(playlists)}件）"]
+
+    if playlists:
+        for p in playlists:
+            n = sum(1 for tid in p["track_ids"] if tid in by_id)
+            lines.append(f"・{_safe(p['name'])}（{n}曲）")
+    else:
+        lines.append("（なし）")
+
+    lines += ["", "再生: `!mplay 名前`（他の人の分は `!mplay ユーザー名:名前`）"]
+
+    await send_chunks(ctx, lines)
+
 @bot.command(name="mhelp")
 async def mhelp(ctx):
     await ctx.send("""\
@@ -3971,6 +4097,8 @@ async def mhelp(ctx):
 - !mpause/!mresume: 楽曲の一時停止/再生
 - !mskip: 再生中の楽曲を飛ばす
 - !mqueue: 再生中の楽曲とキューを表示
+- !mupload: 楽曲をURLから直接アップロード
+- !mlist: 楽曲、プレイリストの一覧を表示
 - !mlink: 楽曲追加用リンク""")
 
 @bot.command(name="mlink")
