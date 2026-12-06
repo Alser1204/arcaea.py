@@ -3917,31 +3917,23 @@ async def mqueue(ctx):
 
 @bot.command(name="mpause")
 async def mpause(ctx):
-    """再生を一時停止する"""
+    """一時停止 / 再開を切り替える"""
 
     state = get_music_state(ctx.guild.id)
     vc = ctx.voice_client
 
-    if not state.running or vc is None or not vc.is_playing():
+    if not state.running or vc is None:
+        await ctx.send("再生していません。")
+        return
+
+    if vc.is_paused():
+        vc.resume()
+        await ctx.send("▶ 再開します。")
+    elif vc.is_playing():
+        vc.pause()
+        await ctx.send("⏸ 一時停止しました。もう一度 `!mpause` で再開します。")
+    else:
         await ctx.send("再生中ではありません。")
-        return
-
-    vc.pause()
-    await ctx.send("⏸ 一時停止しました。`!mresume` で再開します。")
-
-
-@bot.command(name="mresume")
-async def mresume(ctx):
-    """一時停止を解除する"""
-
-    vc = ctx.voice_client
-
-    if vc is None or not vc.is_paused():
-        await ctx.send("一時停止中ではありません。")
-        return
-
-    vc.resume()
-    await ctx.send("▶ 再開します。")
 
 
 @bot.command(aliases=["mv"])
@@ -4094,7 +4086,7 @@ async def mhelp(ctx):
 - !mstop: 楽曲の停止
 - !mvol: 楽曲のボリューム調整
 - !mtest: 音声テスト
-- !mpause/!mresume: 楽曲の一時停止/再生
+- !mpause: 楽曲の一時停止/再生
 - !mskip: 再生中の楽曲を飛ばす
 - !mqueue: 再生中の楽曲とキューを表示
 - !mupload: 楽曲をURLから直接アップロード
