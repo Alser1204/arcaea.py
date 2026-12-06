@@ -1,6 +1,6 @@
 # リログ用
 
-
+import time
 from discord.ext import commands, tasks
 import discord
 import os
@@ -3627,6 +3627,60 @@ async def resolve_target(ctx, query):
 
     return obj["name"], seq, "playlist"
 
+class TimedSource(discord.AudioSource):
+    """送信の遅れを計測するための薄いラッパー（診断用）"""
+
+    def __init__(self, source):
+        self.source = source
+        self.last = None
+        self.frames = 0       # 1フレーム = 20ms
+        self.late = 0
+        self.slow_reads = 0
+        self.max_gap = 0.0
+
+    def read(self):
+        now = time.perf_counter()
+
+        if self.last is not None:
+            gap = now - self.last
+            if gap > 0.06:    # 通常は約20ms。60msを超えたら送信が遅れている
+                self.late += 1
+                self.max_gap = max(self.max_gap, gap)
+                if self.late <= 50:
+                    print(
+                        f"[遅延] 送信が{gap * 1000:.0f}ms空いた"
+                        f"（曲の約{self.frames * 0.02:.1f}秒付近）",
+                        flush=True,
+                    )
+        self.last = now
+
+        t0 = time.perf_counter()
+        data = self.source.read()
+        took = time.perf_counter() - t0
+
+        if took > 0.03:
+            self.slow_reads += 1
+            if self.slow_reads <= 50:
+                print(
+                    f"[読込が遅い] ffmpegから{took * 1000:.0f}ms待った"
+                    f"（曲の約{self.frames * 0.02:.1f}秒付近）",
+                    flush=True,
+                )
+
+        self.frames += 1
+        return data
+
+    def is_opus(self):
+        return False
+
+    def cleanup(self):
+        print(
+            f"[計測] 再生{self.frames * 0.02:.0f}秒 / "
+            f"送信遅延{self.late}回（最大{self.max_gap * 1000:.0f}ms） / "
+            f"読込遅延{self.slow_reads}回",
+            flush=True,
+        )
+        self.source.cleanup()
 
 async def play_file(voice_client, path, state):
     """1ファイルを再生し、終わる（または停止される）まで待つ"""
@@ -3640,7 +3694,7 @@ async def play_file(voice_client, path, state):
         )
 
     source = discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(path),
+        TimedSource(discord.FFmpegPCMAudio(path)),
         volume=state.volume
     )
     state.source = source
