@@ -4036,7 +4036,7 @@ async def send_chunks(ctx, lines, limit=1900):
         await ctx.send(buf, allowed_mentions=none)
 
 
-@bot.command(aliases=["ml"])
+@bot.command(name="mlist")
 async def mlist(ctx, *, user: str = None):
     """保存済みの曲とプレイリストを表示。引数なしは自分の分、ユーザー名を付けるとその人の分"""
 
