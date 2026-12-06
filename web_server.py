@@ -54,6 +54,7 @@ HTML = """
             padding: 16px;
             background: #f5f5f5;
             color: #222;
+            overflow-wrap: anywhere;   /* 長い文字列は、どこでも折り返す */
         }
         .wrap { max-width: 1000px; margin: 0 auto; }
         h1 { text-align: center; font-size: 1.4em; margin: 8px 0 16px; }
@@ -65,10 +66,10 @@ HTML = """
             margin-bottom: 16px;
         }
 
-        /* スマホ: 1列（アップロード → 曲一覧 → プレイリスト作成 → プレイリスト一覧） */
+        /* スマホ: 1列。minmax(0,1fr) で、中身に押し広げられないようにする */
         .layout {
             display: grid;
-            grid-template-columns: 1fr;
+            grid-template-columns: minmax(0, 1fr);
             grid-template-areas:
                 "upload"
                 "tracks"
@@ -80,13 +81,14 @@ HTML = """
         /* PC: 2列（左: 操作 / 右: 曲一覧） */
         @media (min-width: 800px) {
             .layout {
-                grid-template-columns: 1fr 1fr;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
                 grid-template-areas:
                     "upload tracks"
                     "plform tracks"
                     "playlists tracks";
             }
         }
+        .layout > * { min-width: 0; }
         .a-upload { grid-area: upload; }
         .a-tracks { grid-area: tracks; }
         .a-plform { grid-area: plform; }
@@ -131,11 +133,15 @@ HTML = """
         .btn-sm { padding: 6px 10px; font-size: 0.85em; }
         .btn-sub { background: #888; }
         .delete { background: #c0392b; }
+        .icon-btn { padding: 6px 9px; font-size: 0.9em; line-height: 1; }
 
         .hint { color: #666; font-size: 0.85em; margin: 4px 0; }
+        .toolbar { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+        .toolbar form { margin: 0; }
 
-        /* 一覧: 高さを制限して中だけスクロール */
+        /* 一覧: 高さを制限して、中だけスクロール */
         .scroll { max-height: 55vh; overflow-y: auto; }
+
         .item {
             display: flex;
             align-items: center;
@@ -145,31 +151,51 @@ HTML = """
         }
         .item:last-child { border-bottom: none; }
         .item form { margin: 0; }
-        .item label {
+
+        .item-check {
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 10px;
             flex: 1;
             min-width: 0;
             cursor: pointer;
         }
-        .item-main { flex: 1; min-width: 0; }
+        .item-main { display: block; flex: 1; min-width: 0; }
+
+        /* 曲名: 2行まで表示して、残りは「…」。全文は title 属性で表示 */
         .item-title {
-            font-weight: bold;
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+            line-clamp: 2;
             overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+            font-weight: bold;
         }
         .item-sub {
+            display: block;
             color: #666;
             font-size: 0.8em;
-            font-weight: normal;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
         }
+        .actions { display: flex; gap: 4px; flex: none; }
+
+        /* プレイリストの曲一覧（折りたたみ） */
+        .pl-detail { margin-top: 4px; }
+        .pl-detail > summary {
+            font-size: 0.85em;
+            font-weight: normal;
+            color: #555;
+        }
+        .pl-list {
+            margin: 6px 0 0;
+            padding-left: 1.6em;
+            max-height: 160px;
+            overflow-y: auto;
+            font-size: 0.85em;
+        }
         .empty { color: #666; margin: 4px 0; }
-        .toolbar { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
     </style>
 </head>
 <body>
@@ -237,15 +263,15 @@ HTML = """
             <button type="submit" form="plform" formaction="/delete_selected" formnovalidate
                     class="delete btn-sm"
                     onclick="return confirm('チェックした曲を削除しますか？')">選択削除</button>
+            <form action="/delete_all" method="post"
+                  onsubmit="return confirm('登録済みの音声をすべて削除します。よろしいですか？')">
+                <button type="submit" class="delete btn-sm">全件削除</button>
+            </form>
         </div>
-        <form action="/delete_all" method="post" style="margin:0 0 6px"
-                onsubmit="return confirm('登録済みの音声をすべて削除します。よろしいですか？')">
-             <button type="submit" class="delete btn-sm">全件削除</button>
-        </form>
         <div class="scroll" id="tracklist">
             {% for track in tracks %}
             <div class="item" data-name="{{ track.name|lower }}">
-                <label>
+                <label class="item-check">
                     <input
                         type="checkbox"
                         class="trk"
@@ -255,19 +281,21 @@ HTML = """
                         {% if edit_pl and track.id in edit_pl.track_ids %}checked{% endif %}
                     >
                     <span class="item-main">
-                        <div class="item-title">{{ track.name }}</div>
-                        <div class="item-sub">{{ track.filename }}</div>
+                        <span class="item-title" title="{{ track.name }}">{{ track.name }}</span>
+                        <span class="item-sub" title="{{ track.filename }}">{{ track.filename }}</span>
                     </span>
                 </label>
-                <form action="/rename/{{ track.id }}" method="post"
-                      data-name="{{ track.name }}" onsubmit="return askName(this)">
-                    <input type="hidden" name="new_name">
-                    <button class="btn-sub btn-sm" type="submit">名前変更</button>
-                </form>
-                <form action="/delete/{{ track.id }}" method="post"
-                      onsubmit="return confirm('削除しますか？')">
-                    <button class="delete btn-sm" type="submit">削除</button>
-                </form>
+                <div class="actions">
+                    <form action="/rename/{{ track.id }}" method="post"
+                          data-name="{{ track.name }}" onsubmit="return askName(this)">
+                        <input type="hidden" name="new_name">
+                        <button class="btn-sub icon-btn" type="submit" title="名前変更">✏️</button>
+                    </form>
+                    <form action="/delete/{{ track.id }}" method="post"
+                          onsubmit="return confirm('削除しますか？')">
+                        <button class="delete icon-btn" type="submit" title="削除">🗑</button>
+                    </form>
+                </div>
             </div>
             {% else %}
             <p class="empty">登録された音声はありません。</p>
@@ -308,19 +336,26 @@ HTML = """
             {% for p in playlists %}
             <div class="item">
                 <div class="item-main">
-                    <div class="item-title">
-                        {{ p.name }}
-                        <span class="item-sub">({{ p.track_names|length }}曲)</span>
-                    </div>
-                    <div class="item-sub">
-                        {{ p.track_names|join(" / ") if p.track_names else "（再生可能な曲なし）" }}{% if p.missing %} ・期限切れ{{ p.missing }}件{% endif %}
-                    </div>
+                    <span class="item-title" title="{{ p.name }}">{{ p.name }}</span>
+                    <span class="item-sub">
+                        {{ p.track_names|length }}曲{% if p.missing %} ・削除済みの曲 {{ p.missing }}件{% endif %}
+                    </span>
+                    {% if p.track_names %}
+                    <details class="pl-detail">
+                        <summary>曲を表示</summary>
+                        <ol class="pl-list">
+                            {% for n in p.track_names %}<li>{{ n }}</li>{% endfor %}
+                        </ol>
+                    </details>
+                    {% endif %}
                 </div>
-                <a class="btn btn-sm" href="/?edit={{ p.id }}">編集</a>
-                <form action="/playlist/delete/{{ p.id }}" method="post"
-                      onsubmit="return confirm('削除しますか？')">
-                    <button class="delete btn-sm" type="submit">削除</button>
-                </form>
+                <div class="actions">
+                    <a class="btn btn-sub icon-btn" href="/?edit={{ p.id }}" title="編集">✏️</a>
+                    <form action="/playlist/delete/{{ p.id }}" method="post"
+                          onsubmit="return confirm('削除しますか？')">
+                        <button class="delete icon-btn" type="submit" title="削除">🗑</button>
+                    </form>
+                </div>
             </div>
             {% else %}
             <p class="empty">プレイリストはありません。</p>
