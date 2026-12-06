@@ -3,7 +3,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import timedelta
-from urllib.parse import urlparse
 from audio_import import fetch_audio
 from flask import (
     Flask,
