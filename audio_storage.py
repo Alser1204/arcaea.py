@@ -6,10 +6,18 @@ import threading
 
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-
+from botocore.config import Config
 import boto3
 from botocore.exceptions import ClientError
 
+s3 = boto3.client(
+    "s3",
+    endpoint_url=R2_ENDPOINT,
+    aws_access_key_id=R2_ACCESS_KEY_ID,
+    aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+    region_name="auto",
+    config=Config(signature_version="s3v4"),
+)
 
 # =========================
 # R2設定
@@ -149,7 +157,7 @@ def cleanup_expired():
 # 音声アップロード
 # =========================
 
-def upload_audio(file_data, filename, track_name, owner):
+def upload_audio(file_data, filename, track_name, owner, source_url=None):
     """
     音声ファイルをR2にアップロードする
 
@@ -216,6 +224,7 @@ def upload_audio(file_data, filename, track_name, owner):
             "key": key,
             "size": len(file_data),
             "owner": owner,
+            "source_url": source_url,
             "uploaded_at": datetime.now(timezone.utc).isoformat()
         }
 
@@ -376,3 +385,38 @@ def list_owners():
     with _storage_lock:
         data = _load_metadata()
         return {_owner_of(t) for t in data["tracks"].values()} - {""}
+
+def find_by_source(owner, source_url):
+    """同じURLから保存済みの曲を探す（同じユーザー内）。無ければ None"""
+
+    owner = normalize_owner(owner)
+
+    with _storage_lock:
+        data = _load_metadata()
+
+        for t in data["tracks"].values():
+            if _owner_of(t) == owner and t.get("source_url") == source_url:
+                return t
+
+    return None
+
+
+def get_audio_url(track_id, owner=None, expires=3600):
+    """ブラウザで試聴するための、期限付きURLを作る。見つからない・持ち主が違えば None"""
+
+    with _storage_lock:
+        data = _load_metadata()
+
+    track = data["tracks"].get(track_id)
+
+    if track is None:
+        return None
+
+    if owner is not None and _owner_of(track) != normalize_owner(owner):
+        return None
+
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": BUCKET, "Key": track["key"]},
+        ExpiresIn=expires,
+    )
