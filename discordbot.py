@@ -31,6 +31,7 @@ import traceback
 from playlist_storage import list_playlists
 from matching import find_one
 from urllib.parse import urlparse
+from audio_tags import probe, collect_tags, find_lyrics
 import logging
 
 voice_logger = logging.getLogger("discord.voice_client")
@@ -3554,6 +3555,7 @@ class MusicState:
         self.running = False
         self.stop = False
         self.skipped = False
+        self.repeat = False         # 再生中の曲を繰り返す
         self.volume_percent = 100   # 標準 = 100%
         self.source = None          # 再生中の音源（再生中に音量を変えるため）
         self.current = None         # 再生中のキュー項目
@@ -3743,7 +3745,7 @@ def release_unused_files(state):
             pass
 
 
-async def play_item(ctx, state, voice_client, item):
+async def play_item(ctx, state, voice_client, item, announce=True):
     """キューの1曲を再生する。取得に失敗したら False"""
 
     track = item["track"]
@@ -3771,6 +3773,12 @@ async def play_item(ctx, state, voice_client, item):
     if state.stop or not voice_client.is_connected():
         return True
 
+    if announce:
+        try:
+            await ctx.send(f"▶ 再生中: {_item_label(item)}")
+        except Exception:
+            pass  # 表示に失敗しても、再生は続ける
+
     state.skipped = False
     await play_file(voice_client, path, state)
     return True
@@ -3780,6 +3788,7 @@ async def run_player(ctx, state, voice_client):
     """キューが空になるまで、1曲ずつ順番に再生する"""
 
     state.stop = False
+    state.repeat = False
 
     try:
         while state.queue and not state.stop and voice_client.is_connected():
@@ -3788,7 +3797,11 @@ async def run_player(ctx, state, voice_client):
 
             ok = await play_item(ctx, state, voice_client, item)
 
-            # ループ中の曲は、キューの末尾に戻す（取得に失敗した曲は戻さない）
+            # 「再生中の曲をループ」が有効な間は、同じ曲を繰り返す
+            while ok and state.repeat and not state.stop and voice_client.is_connected():
+                ok = await play_item(ctx, state, voice_client, item, announce=False)
+
+            # ループ中のグループの曲は、キューの末尾に戻す（取得に失敗した曲は戻さない）
             if ok and item["group"]["loop"] and not state.stop:
                 state.queue.append(item)
 
@@ -3801,6 +3814,7 @@ async def run_player(ctx, state, voice_client):
 
     finally:
         state.running = False
+        state.repeat = False
         state.current = None
         state.source = None
         state.queue.clear()
@@ -3879,8 +3893,10 @@ async def play_or_enqueue(ctx, entry):
         )
         return
 
-    count = f"（{len(items)}曲）" if len(items) > 1 else ""
-    await ctx.send(f"{'🔁' if entry['loop'] else '🎵'} {label}「{name}」{count}を再生します。")
+    if len(items) > 1:
+        await ctx.send(
+            f"{'🔁' if entry['loop'] else '📃'} {label}「{name}」（{len(items)}曲）を再生します。"
+        )
 
     await run_player(ctx, state, voice_client)
 
@@ -3912,26 +3928,21 @@ async def mplay(ctx, *, query: str):
 
 @bot.command(aliases=["ml"])
 async def mloop(ctx, *, query: str = None):
-    """曲/プレイリストをループ再生（再生中ならキューに追加）。引数なしなら再生中のループを切り替え"""
+    """引数なし: 再生中の曲のループを切り替え。引数あり: 曲/プレイリストをループ再生（再生中ならキューに追加）"""
 
     if query is None:
         state = get_music_state(ctx.guild.id)
 
         if not state.running or state.current is None:
-            await ctx.send("使い方: `!mloop 曲名またはプレイリスト名`")
+            await ctx.send("再生中の曲がありません。`!mloop 曲名またはプレイリスト名` でも使えます。")
             return
 
-        group = state.current["group"]
-        group["loop"] = not group["loop"]
+        state.repeat = not state.repeat
+        name = _safe(state.current["track"]["name"])
 
-        what = (
-            f"プレイリスト「{_safe(group['name'])}」"
-            if group["kind"] == "playlist"
-            else f"「{_safe(group['name'])}」"
-        )
         await ctx.send(
-            f"🔁 {what}のループ: ON" if group["loop"]
-            else f"{what}のループ: OFF（今の曲が終わったら、次へ進みます）"
+            f"🔂 再生中の曲をループします: 「{name}」" if state.repeat
+            else "🔂 ループを解除しました。この曲が終わったら、次へ進みます。"
         )
         return
 
@@ -3968,8 +3979,9 @@ async def mskip(ctx):
         await ctx.send("再生中の曲がありません。")
         return
 
-    title = state.current_track["name"] if state.current_track else "再生中の曲"
+    title = _safe(state.current_track["name"]) if state.current_track else "再生中の曲"
 
+    state.repeat = False   # 曲単位のループは解除して、次へ進む
     state.skipped = True
     vc.stop()
 
@@ -4180,6 +4192,170 @@ async def mlist(ctx, *, user: str = None):
 
     await send_chunks(ctx, lines)
 
+async def with_track_file(state, track, func):
+    """曲のファイルに func(path) を実行する。再生用に取得済みならそれを使い、なければ一時ダウンロードする"""
+
+    path = state.files.get(track["id"])
+
+    if path and os.path.exists(path):
+        return await asyncio.to_thread(func, path)
+
+    fd, tmp = tempfile.mkstemp(suffix=Path(track["filename"]).suffix or ".mp3")
+    os.close(fd)
+
+    try:
+        await asyncio.to_thread(download_audio, track["id"], tmp)
+        return await asyncio.to_thread(func, tmp)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+async def pick_track(ctx, query):
+    """引数があれば曲を検索、なければ再生中の曲を返す。決まらなければ案内して None"""
+
+    if not query:
+        track = get_music_state(ctx.guild.id).current_track
+
+        if track is None:
+            await ctx.send("再生中の曲がありません。曲名を指定してください。")
+            return None
+
+        return track
+
+    target = await resolve_target(ctx, query)
+    if target is None:
+        return None
+
+    name, tracks, kind = target
+
+    if kind == "playlist":
+        await ctx.send("プレイリストではなく、曲名を指定してください。")
+        return None
+
+    return tracks[0]
+
+
+def _fmt_time(sec):
+    sec = int(round(float(sec)))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+MAX_LYRIC_CHARS = 6000
+
+
+@bot.command(name="mlyric")
+async def mlyric(ctx, *, query: str = None):
+    """埋め込まれた歌詞を表示する。引数なしなら再生中の曲"""
+
+    track = await pick_track(ctx, query)
+    if track is None:
+        return
+
+    state = get_music_state(ctx.guild.id)
+
+    try:
+        info = await with_track_file(state, track, probe)
+    except Exception:
+        print("メタデータ取得エラー:", traceback.format_exc())
+        await ctx.send("メタデータを読み取れませんでした。")
+        return
+
+    lyrics = find_lyrics(collect_tags(info))
+
+    if not lyrics:
+        await ctx.send(
+            f"「{_safe(track['name'])}」には、歌詞（UNSYNCEDLYRICS など）が埋め込まれていません。"
+        )
+        return
+
+    truncated = len(lyrics) > MAX_LYRIC_CHARS
+    lines = [f"📝 **{_safe(track['name'])}**", ""] + lyrics[:MAX_LYRIC_CHARS].splitlines()
+
+    if truncated:
+        lines += ["", f"…（長いため、先頭{MAX_LYRIC_CHARS}文字までを表示しました）"]
+
+    await send_chunks(ctx, lines)
+
+
+@bot.command(name="minfo")
+async def minfo(ctx, *, query: str = None):
+    """曲の情報（登録内容と、埋め込まれたメタデータ）を表示する。引数なしなら再生中の曲"""
+
+    track = await pick_track(ctx, query)
+    if track is None:
+        return
+
+    state = get_music_state(ctx.guild.id)
+
+    try:
+        info = await with_track_file(state, track, probe)
+    except Exception:
+        print("メタデータ取得エラー:", traceback.format_exc())
+        await ctx.send("メタデータを読み取れませんでした。")
+        return
+
+    tags = collect_tags(info)
+    fmt = info.get("format", {})
+    streams = info.get("streams", [])
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    has_cover = any(s.get("codec_type") == "video" for s in streams)
+    lyrics = find_lyrics(tags)
+
+    lines = [
+        f"ℹ️ **{_safe(track['name'])}**",
+        f"ファイル名: {_safe(track['filename'])}",
+        f"登録者: {_safe(track.get('owner') or '不明')}",
+        f"登録日時: {track['uploaded_at'][:16].replace('T', ' ')}（UTC）",
+        f"サイズ: {track['size'] / 1024 / 1024:.1f}MB",
+    ]
+
+    if fmt.get("duration"):
+        lines.append(f"長さ: {_fmt_time(fmt['duration'])}")
+
+    parts = [audio.get("codec_name", "不明")]
+    bitrate = fmt.get("bit_rate") or audio.get("bit_rate")
+
+    if bitrate:
+        parts.append(f"{int(bitrate) // 1000}kbps")
+    if audio.get("sample_rate"):
+        parts.append(f"{int(audio['sample_rate']) / 1000:g}kHz")
+    if audio.get("channels"):
+        parts.append(f"{audio['channels']}ch")
+
+    lines.append(f"形式: {' / '.join(parts)}")
+
+    lines.append("")
+    lines.append("【埋め込まれたメタデータ】")
+
+    fields = [
+        ("タイトル", tags.get("title")),
+        ("アーティスト", tags.get("artist")),
+        ("アルバム", tags.get("album")),
+        ("アルバムアーティスト", tags.get("album_artist") or tags.get("albumartist")),
+        ("日付", tags.get("date") or tags.get("year")),
+        ("トラック", tags.get("track") or tags.get("tracknumber")),
+        ("ディスク", tags.get("disc") or tags.get("discnumber")),
+        ("ジャンル", tags.get("genre")),
+        ("作曲", tags.get("composer")),
+    ]
+
+    shown = False
+    for label, value in fields:
+        if value:
+            lines.append(f"{label}: {_safe(value[:100])}")
+            shown = True
+
+    if not shown:
+        lines.append("（タイトルなどのタグは入っていません）")
+
+    lines.append(f"カバーアート: {'あり' if has_cover else 'なし'}")
+    lines.append(f"歌詞: {'あり（' + str(len(lyrics)) + '文字）→ !mlyric' if lyrics else 'なし'}")
+
+    await send_chunks(ctx, lines)
+
 @bot.command(name="mhelp")
 async def mhelp(ctx):
     await ctx.send("""\
@@ -4191,6 +4367,8 @@ async def mhelp(ctx):
 - !mpause: 楽曲の一時停止/再生
 - !mskip: 再生中の楽曲を飛ばす
 - !mqueue: 再生中の楽曲とキューを表示
+- !mlyric: 楽曲の歌詞を表示
+- !minfo: 楽曲のメタデータを表示
 - !mupload: 楽曲をURLから直接アップロード
 - !mlist: 楽曲、プレイリストの一覧を表示
 - !mlink: 楽曲追加用リンク""")
