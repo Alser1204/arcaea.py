@@ -3546,7 +3546,7 @@ MAX_VOL_PERCENT = 300    # !mvol の上限（300% = BASE_VOLUME*3）
 
 BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
 MAX_VOL_PERCENT = 300    # !mvol の上限
-MAX_QUEUE = 50           # キューに入れられる上限
+MAX_QUEUE = 200  # キューに入れられる曲数の上限（プレイリストは1曲ずつ数える）
 
 
 class MusicState:
@@ -3556,13 +3556,17 @@ class MusicState:
         self.skipped = False
         self.volume_percent = 100   # 標準 = 100%
         self.source = None          # 再生中の音源（再生中に音量を変えるため）
-        self.current = None         # 再生中のエントリ
-        self.current_track = None   # 再生中の曲
-        self.queue = []             # 待機中のエントリ
+        self.current = None         # 再生中のキュー項目
+        self.queue = []             # 待機中のキュー項目（1曲ずつ）
+        self.files = {}             # track id -> ダウンロード済みの一時ファイル
 
     @property
     def volume(self):
         return BASE_VOLUME * self.volume_percent / 100
+
+    @property
+    def current_track(self):
+        return self.current["track"] if self.current else None
 
 
 _music_states = {}
@@ -3708,72 +3712,88 @@ async def play_file(voice_client, path, state):
         print(f"音声再生エラー: {error}")
 
 
-async def play_entry(ctx, state, voice_client, entry):
-    """キューの1エントリ（曲またはプレイリスト）を再生する"""
+def make_items(entry):
+    """エントリ（曲またはプレイリスト）を、1曲ずつのキュー項目にする。
+    同じエントリの項目は、ループの設定（group）を共有する"""
 
-    cache = {}  # track id -> 一時ファイル（ループ時の再ダウンロードを避ける）
+    group = {"name": entry["name"], "kind": entry["kind"], "loop": entry["loop"]}
+    return [{"track": t, "group": group} for t in entry["tracks"]]
 
-    try:
-        while True:
-            played = 0
 
-            for track in entry["tracks"]:
-                if state.stop or not voice_client.is_connected():
-                    return
+def _item_label(item):
+    name = _safe(item["track"]["name"])
+    g = item["group"]
+    extra = f"（📃{_safe(g['name'])}）" if g["kind"] == "playlist" else ""
+    loop = " 🔁" if g["loop"] else ""
+    return f"{name}{extra}{loop}"
 
-                path = cache.get(track["id"])
 
-                if path is None:
-                    suffix = Path(track["filename"]).suffix or ".mp3"
-                    fd, path = tempfile.mkstemp(suffix=suffix)
-                    os.close(fd)
-                    cache[track["id"]] = path
+def release_unused_files(state):
+    """再生中・待機中のどの曲にも使われない一時ファイルを削除する"""
 
-                    try:
-                        await asyncio.to_thread(download_audio, track["id"], path)
-                    except Exception:
-                        print("ダウンロード失敗:", traceback.format_exc())
-                        await ctx.send(f"「{track['name']}」を取得できないためスキップします。")
-                        cache.pop(track["id"], None)
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
-                        continue
+    needed = {i["track"]["id"] for i in state.queue}
+    if state.current:
+        needed.add(state.current["track"]["id"])
 
-                state.skipped = False
-                state.current_track = track
-                await play_file(voice_client, path, state)
-                played += 1
+    for tid in [t for t in state.files if t not in needed]:
+        path = state.files.pop(tid)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
-                if state.skipped:
-                    state.skipped = False
-                    if len(entry["tracks"]) == 1:
-                        return  # 単曲（ループ中を含む）はエントリごと飛ばす
 
-            # 1曲も再生できなかった周回があればループを打ち切る（無限ループ防止）
-            if not entry["loop"] or state.stop or played == 0:
-                return
+async def play_item(ctx, state, voice_client, item):
+    """キューの1曲を再生する。取得に失敗したら False"""
 
-    finally:
-        state.current_track = None
-        for p in cache.values():
+    track = item["track"]
+    path = state.files.get(track["id"])
+
+    if path is None:
+        suffix = Path(track["filename"]).suffix or ".mp3"
+        fd, path = tempfile.mkstemp(suffix=suffix)
+        os.close(fd)
+
+        try:
+            await asyncio.to_thread(download_audio, track["id"], path)
+        except Exception:
+            print("ダウンロード失敗:", traceback.format_exc())
+            await ctx.send(f"「{_safe(track['name'])}」を取得できないためスキップします。")
             try:
-                os.remove(p)
+                os.remove(path)
             except OSError:
                 pass
+            return False
+
+        state.files[track["id"]] = path
+
+    # ダウンロード中に停止された場合は、再生しない
+    if state.stop or not voice_client.is_connected():
+        return True
+
+    state.skipped = False
+    await play_file(voice_client, path, state)
+    return True
 
 
 async def run_player(ctx, state, voice_client):
-    """キューが空になるまで、エントリを順番に再生する"""
+    """キューが空になるまで、1曲ずつ順番に再生する"""
 
     state.stop = False
 
     try:
         while state.queue and not state.stop and voice_client.is_connected():
-            entry = state.queue.pop(0)
-            state.current = entry
-            await play_entry(ctx, state, voice_client, entry)
+            item = state.queue.pop(0)
+            state.current = item
+
+            ok = await play_item(ctx, state, voice_client, item)
+
+            # ループ中の曲は、キューの末尾に戻す（取得に失敗した曲は戻さない）
+            if ok and item["group"]["loop"] and not state.stop:
+                state.queue.append(item)
+
+            state.current = None
+            release_unused_files(state)
 
     except Exception:
         print("再生処理エラー:", traceback.format_exc())
@@ -3782,9 +3802,9 @@ async def run_player(ctx, state, voice_client):
     finally:
         state.running = False
         state.current = None
-        state.current_track = None
         state.source = None
         state.queue.clear()
+        release_unused_files(state)
 
         try:
             if voice_client.is_connected():
@@ -3799,7 +3819,7 @@ def _safe(text):
 
 
 async def play_or_enqueue(ctx, entry):
-    """エントリを再生する。すでに再生中なら、キューの末尾に追加する"""
+    """エントリを再生する。再生中なら、キューの末尾に追加する（プレイリストは1曲ずつに展開）"""
 
     if not ctx.author.voice or not ctx.author.voice.channel:
         await ctx.send("ボイスチャンネルに参加していないため、再生・キュー追加は行いませんでした。")
@@ -3813,8 +3833,10 @@ async def play_or_enqueue(ctx, entry):
         await ctx.send("ボットは別のボイスチャンネルで再生中です。")
         return
 
-    if state.running and len(state.queue) >= MAX_QUEUE:
-        await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}件）。")
+    items = make_items(entry)
+
+    if state.running and len(state.queue) + len(items) > MAX_QUEUE:
+        await ctx.send(f"キューに入りきりません（最大{MAX_QUEUE}曲）。")
         return
 
     label = "プレイリスト" if entry["kind"] == "playlist" else "曲"
@@ -3823,15 +3845,23 @@ async def play_or_enqueue(ctx, entry):
 
     # 再生中（接続処理中を含む）なら、キューの末尾に追加する
     if state.running:
-        state.queue.append(entry)
-        await ctx.send(
-            f"➕ キューの{len(state.queue)}番目に追加しました: {label}「{name}」{loop_mark}"
-        )
+        first = len(state.queue) + 1
+        state.queue.extend(items)
+
+        if len(items) == 1:
+            await ctx.send(
+                f"➕ キューの{first}番目に追加しました: {label}「{name}」{loop_mark}"
+            )
+        else:
+            await ctx.send(
+                f"➕ {label}「{name}」の{len(items)}曲を、"
+                f"キューの{first}〜{first + len(items) - 1}番目に追加しました{loop_mark}"
+            )
         return
 
     # 接続中に別の !mplay が来てもキューに入るよう、先に再生中フラグを立てる
     state.running = True
-    state.queue.append(entry)
+    state.queue.extend(items)
 
     try:
         if voice_client is None:
@@ -3849,7 +3879,8 @@ async def play_or_enqueue(ctx, entry):
         )
         return
 
-    await ctx.send(f"{'🔁' if entry['loop'] else '🎵'} {label}「{name}」を再生します。")
+    count = f"（{len(items)}曲）" if len(items) > 1 else ""
+    await ctx.send(f"{'🔁' if entry['loop'] else '🎵'} {label}「{name}」{count}を再生します。")
 
     await run_player(ctx, state, voice_client)
 
@@ -3890,11 +3921,17 @@ async def mloop(ctx, *, query: str = None):
             await ctx.send("使い方: `!mloop 曲名またはプレイリスト名`")
             return
 
-        entry = state.current
-        entry["loop"] = not entry["loop"]
+        group = state.current["group"]
+        group["loop"] = not group["loop"]
+
+        what = (
+            f"プレイリスト「{_safe(group['name'])}」"
+            if group["kind"] == "playlist"
+            else f"「{_safe(group['name'])}」"
+        )
         await ctx.send(
-            "🔁 ループ: ON" if entry["loop"]
-            else "ループ: OFF（今の曲・周回が終わったら次へ進みます）"
+            f"🔁 {what}のループ: ON" if group["loop"]
+            else f"{what}のループ: OFF（今の曲が終わったら、次へ進みます）"
         )
         return
 
@@ -3939,7 +3976,7 @@ async def mskip(ctx):
     await ctx.send(f"⏭ スキップしました: {title}")
 
 
-@bot.command(naliases=["mq"])
+@bot.command(aliases=["mq"])
 async def mqueue(ctx):
     """再生中の曲と、待機中のキューを表示する"""
 
@@ -3952,21 +3989,32 @@ async def mqueue(ctx):
     lines = []
 
     if state.current is not None:
-        now = state.current_track["name"] if state.current_track else "…"
-        lines.append(f"▶ {state.current['name']}（再生中: {now}）")
+        lines.append(f"▶ {_item_label(state.current)}")
 
-    for i, e in enumerate(state.queue[:10], 1):
-        mark = "📃" if e["kind"] == "playlist" else "🎵"
-        loop = " 🔁" if e["loop"] else ""
-        lines.append(f"{i}. {mark} {e['name']}{loop}")
+    for i, item in enumerate(state.queue[:15], 1):
+        lines.append(f"{i}. {_item_label(item)}")
 
-    if len(state.queue) > 10:
-        lines.append(f"…ほか{len(state.queue) - 10}件")
+    if len(state.queue) > 15:
+        lines.append(f"…ほか{len(state.queue) - 15}曲")
 
     if not state.queue:
         lines.append("キューは空です。")
 
-    await ctx.send("\n".join(lines))
+    await send_chunks(ctx, lines)
+
+
+@bot.command(name="mshuffle")
+async def mshuffle(ctx):
+    """待機中のキューをシャッフルする"""
+
+    state = get_music_state(ctx.guild.id)
+
+    if not state.running or len(state.queue) < 2:
+        await ctx.send("シャッフルできるキューがありません（2曲以上必要です）。")
+        return
+
+    random.shuffle(state.queue)
+    await ctx.send(f"🔀 キューの{len(state.queue)}曲をシャッフルしました。")
 
 
 @bot.command(name="mpause")
