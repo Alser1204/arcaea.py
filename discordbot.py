@@ -21,11 +21,11 @@ import csv
 import jaconv
 import boto3
 from web_server import start_web_server, _normalize_safe
+from audio_import import fetch_audio, canonical_url
 from audio_storage import (
     upload_audio, list_audio, download_audio, normalize_owner, list_owners,
-    MAX_AUDIO_FILES,
+    MAX_AUDIO_FILES, find_by_source,
 )
-from audio_import import fetch_audio
 import tempfile
 from pathlib import Path
 import traceback
@@ -3551,6 +3551,59 @@ BASE_VOLUME = 0.05        # !mvol 100 のときの実際の音量
 MAX_VOL_PERCENT = 300    # !mvol の上限
 MAX_QUEUE = 200  # キューに入れられる曲数の上限（プレイリストは1曲ずつ数える）
 
+IDLE_DISCONNECT_SEC = 30   # 無人になってから、切断するまでの猶予（秒）
+
+_alone_tasks = {}          # guild id -> 切断までのタイマー
+
+
+async def _leave_after_delay(guild):
+    try:
+        await asyncio.sleep(IDLE_DISCONNECT_SEC)
+
+        vc = guild.voice_client
+        if vc is None or not vc.is_connected():
+            return
+
+        # 猶予の間に、誰かが戻っていないか再確認
+        if any(not m.bot for m in vc.channel.members):
+            return
+
+        state = get_music_state(guild.id)
+        state.stop = True
+        state.repeat = False
+        state.queue.clear()
+        vc.stop()
+
+        # 再生中なら、run_player が停止を検知して切断する
+        if not state.running:
+            await vc.disconnect()
+
+    finally:
+        if _alone_tasks.get(guild.id) is asyncio.current_task():
+            _alone_tasks.pop(guild.id, None)
+
+
+@bot.listen("on_voice_state_update")
+async def auto_leave_when_alone(member, before, after):
+    guild = member.guild
+    vc = guild.voice_client
+
+    if vc is None or not vc.is_connected() or vc.channel is None:
+        return
+
+    humans = [m for m in vc.channel.members if not m.bot]
+    existing = _alone_tasks.get(guild.id)
+
+    if humans:
+        if existing:
+            existing.cancel()
+            _alone_tasks.pop(guild.id, None)
+        return
+
+    if existing and not existing.done():
+        return
+
+    _alone_tasks[guild.id] = asyncio.create_task(_leave_after_delay(guild))
 
 class MusicState:
     def __init__(self):
@@ -3922,10 +3975,110 @@ async def start_playback(ctx, query, loop_enabled):
 # コマンド
 # =========================
 
+async def play_url(ctx, raw_url, title=""):
+    """URLの音声を、保存せずに再生する（保存済みの同じURLがあれば、それを再生）"""
+
+    if not await check_can_enqueue(ctx):
+        return
+
+    url = parse_media_url(raw_url)
+    if url is None:
+        await ctx.send(UNSUPPORTED_URL_MSG)
+        return
+
+    key = canonical_url(url)
+    saved = await asyncio.to_thread(find_by_source, ctx.author.name, key)
+
+    if saved:
+        await ctx.send(f"保存済みの曲を再生します: 「{_safe(saved['name'])}」")
+        entry = {"name": saved["name"], "tracks": [saved], "kind": "track", "loop": False}
+        await play_or_enqueue(ctx, entry)
+        return
+
+    result = await fetch_media(ctx, url)
+    if result is None:
+        return
+
+    data, filename, auto_title = result
+    await play_temp(ctx, data, filename, title.strip() or auto_title)
+
+
 @bot.command(aliases=["mp"])
 async def mplay(ctx, *, query: str):
-    """曲またはプレイリストを再生（再生中ならキューに追加）。「ユーザー名:曲名」で他の人の曲も指定可"""
+    """曲名/プレイリスト名で再生。URLなら保存せずに再生（再生中ならキューに追加）"""
+
+    first, _, rest = query.strip().partition(" ")
+
+    if first.strip("<>").lower().startswith(("http://", "https://")):
+        await play_url(ctx, first, rest.strip())
+        return
+
     await start_playback(ctx, query, loop_enabled=False)
+
+
+@bot.command(aliases=["mu"])
+async def mupload(ctx, url: str, *, title: str = ""):
+    """URLから音声を保存して、キューに追加する（保存上限なら保存せずに再生）。例: !mupload URL [曲名]"""
+
+    if not await check_can_enqueue(ctx):
+        return
+
+    url = parse_media_url(url)
+    if url is None:
+        await ctx.send(UNSUPPORTED_URL_MSG)
+        return
+
+    # 同じURLから保存済みなら、再取得せずにそれを再生する
+    key = canonical_url(url)
+    saved = await asyncio.to_thread(find_by_source, ctx.author.name, key)
+
+    if saved:
+        await ctx.send(f"すでに保存されています: 「{_safe(saved['name'])}」。そのまま再生します。")
+        entry = {"name": saved["name"], "tracks": [saved], "kind": "track", "loop": False}
+        await play_or_enqueue(ctx, entry)
+        return
+
+    result = await fetch_media(ctx, url)
+    if result is None:
+        return
+
+    data, filename, auto_title = result
+    name = (title.strip() or auto_title)[:100]
+
+    # 保存上限に達している場合は、保存せずに再生する
+    count = len(await asyncio.to_thread(list_audio, ctx.author.name))
+
+    if count >= MAX_AUDIO_FILES:
+        await play_temp(
+            ctx, data, filename, name,
+            notice=(
+                f"保存上限（{MAX_AUDIO_FILES}曲）に達しているため、保存せずに再生します。"
+                "不要な曲を削除すると、保存できます。"
+            ),
+        )
+        return
+
+    try:
+        track = await asyncio.to_thread(
+            upload_audio, data, filename, name, ctx.author.name, key
+        )
+
+    except ValueError as e:
+        msg = str(e)
+        if "同じ曲名" in msg:
+            msg += "（`!mupload URL 別の曲名` で曲名を指定するか、保存せずに流すなら `!mplay URL`）"
+        await ctx.send(f"保存に失敗しました: {_safe(msg)}")
+        return
+
+    except Exception:
+        print("保存エラー:", traceback.format_exc())
+        await ctx.send("保存に失敗しました。")
+        return
+
+    await ctx.send(f"✅ 登録しました: {_safe(track['name'])}")
+
+    entry = {"name": track["name"], "tracks": [track], "kind": "track", "loop": False}
+    await play_or_enqueue(ctx, entry)
 
 
 @bot.command(aliases=["ml"])
@@ -4179,61 +4332,6 @@ async def play_temp(ctx, data, filename, name, notice=None):
     await play_or_enqueue(ctx, entry)
 
     release_unused_files(state)  # キューに入らなかった場合の、一時ファイルの後始末
-
-
-@bot.command(name="mupload")
-async def mupload(ctx, url: str, *, title: str = ""):
-    """URLから音声を保存して、キューに追加する（保存上限なら保存せずに再生）。例: !mupload URL [曲名]"""
-
-    if not await check_can_enqueue(ctx):
-        return
-
-    url = parse_media_url(url)
-    if url is None:
-        await ctx.send(UNSUPPORTED_URL_MSG)
-        return
-
-    result = await fetch_media(ctx, url)
-    if result is None:
-        return
-
-    data, filename, auto_title = result
-    name = (title.strip() or auto_title)[:100]
-
-    # 保存上限に達している場合は、保存せずに再生する
-    saved = await asyncio.to_thread(list_audio, ctx.author.name)
-
-    if len(saved) >= MAX_AUDIO_FILES:
-        await play_temp(
-            ctx, data, filename, name,
-            notice=(
-                f"保存上限（{MAX_AUDIO_FILES}曲）に達しているため、保存せずに再生します。"
-                "不要な曲を削除すると、保存できます。"
-            ),
-        )
-        return
-
-    try:
-        track = await asyncio.to_thread(
-            upload_audio, data, filename, name, ctx.author.name
-        )
-
-    except ValueError as e:
-        msg = str(e)
-        if "同じ曲名" in msg:
-            msg += "（`!mupload URL 別の曲名` で曲名を指定するか、保存せずに流すなら `!mp URL`）"
-        await ctx.send(f"保存に失敗しました: {_safe(msg)}")
-        return
-
-    except Exception:
-        print("保存エラー:", traceback.format_exc())
-        await ctx.send("保存に失敗しました。")
-        return
-
-    await ctx.send(f"✅ 登録しました: {_safe(track['name'])}")
-
-    entry = {"name": track["name"], "tracks": [track], "kind": "track", "loop": False}
-    await play_or_enqueue(ctx, entry)
 
 
 async def send_chunks(ctx, lines, limit=1900):
