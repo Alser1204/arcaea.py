@@ -3,7 +3,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import timedelta
-from audio_import import fetch_audio
+from audio_import import fetch_audio, canonical_url
+from audio_storage import (
+    upload_audio, list_audio, delete_audio, delete_audios, rename_audio,
+    normalize_owner, find_by_source, get_audio_url,
+)
 from flask import (
     Flask,
     request,
@@ -12,11 +16,6 @@ from flask import (
     render_template_string,
     session,
 )
-
-from audio_storage import (
-    upload_audio, list_audio, delete_audio, delete_audios, rename_audio, normalize_owner
-)
-
 
 from markupsafe import escape
 from audio_normalize import normalize_audio
@@ -195,6 +194,12 @@ HTML = """
             overflow-y: auto;
             font-size: 0.85em;
         }
+        .player { margin: 6px 0; }
+        .player audio { width: 100%; }
+        .order-list { list-style: none; margin: 6px 0; padding: 0; max-height: 220px; overflow-y: auto; }
+        .order-list li { display: flex; align-items: center; gap: 6px; padding: 3px 0; font-size: 0.9em; }
+        .order-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .order-list button { padding: 2px 8px; font-size: 0.8em; }
         .empty { color: #666; margin: 4px 0; }
     </style>
 </head>
@@ -256,6 +261,10 @@ HTML = """
     <!-- 登録済み音声 -->
     <div class="box a-tracks">
         <h2>登録済み音声 ({{ tracks|length }}/50)</h2>
+        <div class="player">
+            <div id="now" class="hint">▶ を押すと試聴できます</div>
+            <audio id="player" controls preload="none"></audio>
+        </div>
         <input type="text" id="filter" placeholder="曲名で絞り込み">
         <div class="toolbar">
             <button type="button" class="btn-sub btn-sm" onclick="setAll(true)">すべて選択</button>
@@ -270,7 +279,8 @@ HTML = """
         </div>
         <div class="scroll" id="tracklist">
             {% for track in tracks %}
-            <div class="item" data-name="{{ track.name|lower }}">
+            <div class="item" data-id="{{ track.id }}"
+                 data-name="{{ track.name|lower }}" data-title="{{ track.name }}">
                 <label class="item-check">
                     <input
                         type="checkbox"
@@ -286,6 +296,9 @@ HTML = """
                     </span>
                 </label>
                 <div class="actions">
+                    <button type="button" class="btn-sub icon-btn" title="試聴"
+                            data-name="{{ track.name }}"
+                            onclick="playPreview('{{ track.id }}', this)">▶</button>
                     <form action="/rename/{{ track.id }}" method="post"
                           data-name="{{ track.name }}" onsubmit="return askName(this)">
                         <input type="hidden" name="new_name">
@@ -309,6 +322,7 @@ HTML = """
             <summary>{{ "プレイリストを編集" if edit_pl else "プレイリストを作成" }}</summary>
             <form id="plform" action="/playlist/save" method="post">
                 <input type="hidden" name="pid" value="{{ edit_pl.id if edit_pl else '' }}">
+                <input type="hidden" name="order" id="orderField">
                 <input
                     type="text"
                     name="playlist_name"
@@ -317,10 +331,11 @@ HTML = """
                     required
                 >
                 <p class="hint">
-                    「登録済み音声」でチェックした曲が入ります（再生順は一覧の並び順）
+                    「登録済み音声」でチェックした曲が、下の再生順に入ります。▲▼で並べ替えられます。
                 </p>
+                <ol id="orderList" class="order-list"></ol>
                 <button class="btn-block" type="submit">
-                    {{ "更新" if edit_pl else "作成" }}（選択 <span id="selcount">0</span> 曲）
+                    {{ "更新" if edit_pl else "作成" }}（<span id="selcount">0</span>曲）
                 </button>
                 {% if edit_pl %}
                 <a class="btn btn-sub btn-block" href="/">編集をやめる</a>
@@ -367,7 +382,7 @@ HTML = """
 </div>
 
 <script>
-    // 曲名での絞り込み
+    // ---- 曲名での絞り込み ----
     const filterInput = document.getElementById("filter");
     filterInput.addEventListener("input", () => {
         const v = filterInput.value.trim().toLowerCase();
@@ -376,11 +391,74 @@ HTML = """
         });
     });
 
-    // 選択中の曲数を表示
-    function updateCount() {
-        document.getElementById("selcount").textContent =
-            document.querySelectorAll(".trk:checked").length;
+    // ---- 曲名の変更 ----
+    function askName(form) {
+        const n = prompt("新しい曲名", form.dataset.name);
+        if (n === null) return false;
+        form.new_name.value = n;
+        return true;
     }
+
+    // ---- 試聴 ----
+    function playPreview(id, btn) {
+        const p = document.getElementById("player");
+        p.src = "/preview/" + id;
+        document.getElementById("now").textContent = "試聴中: " + btn.dataset.name;
+        p.play();
+    }
+
+    // ---- プレイリストの再生順 ----
+    const titles = {};
+    document.querySelectorAll("#tracklist .item").forEach(el => {
+        titles[el.dataset.id] = el.dataset.title;
+    });
+
+    let order = {{ edit_order|tojson }};
+
+    function makeButton(label, onClick) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-sub";
+        b.textContent = label;
+        b.addEventListener("click", onClick);
+        return b;
+    }
+
+    function move(i, d) {
+        const j = i + d;
+        if (j < 0 || j >= order.length) return;
+        [order[i], order[j]] = [order[j], order[i]];
+        renderOrder();
+    }
+
+    function renderOrder() {
+        const ol = document.getElementById("orderList");
+        ol.innerHTML = "";
+
+        order.forEach((id, i) => {
+            const li = document.createElement("li");
+            const name = document.createElement("span");
+            name.className = "order-name";
+            name.textContent = (i + 1) + ". " + (titles[id] || id);
+            li.appendChild(name);
+            li.appendChild(makeButton("▲", () => move(i, -1)));
+            li.appendChild(makeButton("▼", () => move(i, 1)));
+            ol.appendChild(li);
+        });
+
+        document.getElementById("orderField").value = order.join(",");
+        document.getElementById("selcount").textContent = order.length;
+    }
+
+    // チェックの状態を、再生順リストに反映する
+    // （外した曲は削除、新しくチェックした曲は末尾に追加）
+    function syncFromChecks() {
+        const checked = [...document.querySelectorAll(".trk:checked")].map(c => c.value);
+        order = order.filter(id => checked.includes(id));
+        checked.forEach(id => { if (!order.includes(id)) order.push(id); });
+        renderOrder();
+    }
+
     // 表示中の曲を一括で選択/解除（絞り込みで隠れている曲は対象外）
     function setAll(v) {
         document.querySelectorAll("#tracklist .item").forEach(el => {
@@ -388,16 +466,11 @@ HTML = """
                 el.querySelector(".trk").checked = v;
             }
         });
-        updateCount();
+        syncFromChecks();
     }
-    function askName(form) {
-        const n = prompt("新しい曲名", form.dataset.name);
-        if (n === null) return false;
-        form.new_name.value = n;
-        return true;
-    }
-    document.querySelectorAll(".trk").forEach(c => c.addEventListener("change", updateCount));
-    updateCount();
+
+    document.querySelectorAll(".trk").forEach(c => c.addEventListener("change", syncFromChecks));
+    renderOrder();
 </script>
 
 </body>
@@ -462,6 +535,7 @@ def index():
 
     edit_id = request.args.get("edit")
     edit_pl = next((p for p in playlists if p["id"] == edit_id), None)
+    edit_order = [i for i in edit_pl["track_ids"] if i in by_id] if edit_pl else []
 
     return render_template_string(
         HTML,
@@ -469,10 +543,22 @@ def index():
         tracks=tracks,
         playlists=playlists,
         edit_pl=edit_pl,
+        edit_order=edit_order,
         jobs=import_jobs.get(user, []),
         message=message
     )
 
+@app.route("/preview/<track_id>")
+def preview(track_id):
+    user = current_user()
+    if not user:
+        return "", 403
+
+    url = get_audio_url(track_id, owner=user)
+    if url is None:
+        return "", 404
+
+    return redirect(url)
 
 @app.route("/login", methods=["POST"])
 def login():
@@ -639,7 +725,10 @@ def playlist_save():
 
     pid = request.form.get("pid", "").strip()
     name = request.form.get("playlist_name", "")
-    track_ids = request.form.getlist("track_ids")
+    order = request.form.get("order", "").strip()
+    raw_ids = [i for i in order.split(",") if i] if order else request.form.getlist("track_ids")
+    valid = {t["id"] for t in list_audio(user)}
+    track_ids = [i for i in dict.fromkeys(raw_ids) if i in valid]
 
     try:
         if pid:
@@ -693,10 +782,18 @@ def _run_import(user, url, title):
     with _import_sem:
         job["status"] = "処理中"
         try:
+            key = canonical_url(url)
+            saved = find_by_source(user, key)
+
+            if saved:
+                job.update(status="完了", detail=f"すでに保存済み: {saved['name']}")
+                return
+
             data, filename, auto_title = fetch_audio(url)
             data, filename = _normalize_safe(data, filename)
             track = upload_audio(
-                data, filename, (title or auto_title)[:100], owner=user
+                data, filename, (title or auto_title)[:100],
+                owner=user, source_url=key,
             )
             job.update(status="完了", detail=track["name"])
         except ValueError as e:
