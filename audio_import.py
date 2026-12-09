@@ -1,7 +1,7 @@
 import os
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import yt_dlp
 from yt_dlp.utils import DownloadError
@@ -55,3 +55,30 @@ def fetch_audio(url):
             data = f.read()
 
         return data, Path(path).name, info.get("title") or Path(path).stem
+
+def canonical_url(url):
+    """同じ曲を指すURLの表記ゆれを揃える（重複チェック用）"""
+
+    p = urlparse(url.strip())
+    host = (p.hostname or "").lower()
+
+    if host.startswith("www."):
+        host = host[4:]
+
+    if host == "youtu.be":
+        vid = p.path.strip("/").split("/")[0]
+        if vid:
+            return f"https://www.youtube.com/watch?v={vid}"
+
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+        qs = parse_qs(p.query)
+
+        if "v" in qs:
+            return f"https://www.youtube.com/watch?v={qs['v'][0]}"
+
+        parts = [x for x in p.path.split("/") if x]
+        if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+            return f"https://www.youtube.com/watch?v={parts[1]}"
+
+    # それ以外のサイトは、クエリ（?si= などの追跡用）を除いて比べる
+    return f"https://{host}{p.path.rstrip('/')}"
