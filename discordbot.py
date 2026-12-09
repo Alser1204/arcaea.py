@@ -22,7 +22,8 @@ import jaconv
 import boto3
 from web_server import start_web_server, _normalize_safe
 from audio_storage import (
-    upload_audio, list_audio, download_audio, normalize_owner, list_owners
+    upload_audio, list_audio, download_audio, normalize_owner, list_owners,
+    MAX_AUDIO_FILES,
 )
 from audio_import import fetch_audio
 import tempfile
@@ -32,6 +33,7 @@ from playlist_storage import list_playlists
 from matching import find_one
 from urllib.parse import urlparse
 from audio_tags import probe, collect_tags, find_lyrics
+import uuid
 import logging
 
 voice_logger = logging.getLogger("discord.voice_client")
@@ -1838,7 +1840,7 @@ async def logs(ctx):
     await ctx.send("\n".join(log_list))
 
 @bot.command()
-async def next(ctx):
+async def next_turn(ctx):
     global FLAG,turn
     global FLAGS
     FLAGS=0
@@ -1961,7 +1963,7 @@ async def display(ctx):
     
 @bot.command()
 async def codename_help(ctx):
-    await ctx.send("このゲームは、青チームと赤チームに分かれ、リーダーのヒントをもとに自チームの単語だと思うものを当てていくゲームです。\n!codename:ゲーム開始\n!bmember(もしくはrmember) [任意の数の名前] (-l or -d):チームへのメンバーの追加。引数-lをつけると先頭の引数をリーダーに、-dをつけると引数のメンバーを削除。特にゲーム内容に関係は無い。\n!member:現在のメンバーを表示\n!display:現在の状況を表示\n!ldisplay:リーダー用の画像をDMにて表示\n!set [ヒントの単語] [数]:リーダーがヒントの単語と数をセット\n!blue [単語]:青チームが青色だと思う単語を宣言\n!red [単語]:赤チームが赤色だと思う単語を宣言\n!next:ターンをスキップ\n!logs:これまでのログを表示\n!finish:ゲームを終了")
+    await ctx.send("このゲームは、青チームと赤チームに分かれ、リーダーのヒントをもとに自チームの単語だと思うものを当てていくゲームです。\n!codename:ゲーム開始\n!bmember(もしくはrmember) [任意の数の名前] (-l or -d):チームへのメンバーの追加。引数-lをつけると先頭の引数をリーダーに、-dをつけると引数のメンバーを削除。特にゲーム内容に関係は無い。\n!member:現在のメンバーを表示\n!display:現在の状況を表示\n!ldisplay:リーダー用の画像をDMにて表示\n!set [ヒントの単語] [数]:リーダーがヒントの単語と数をセット\n!blue [単語]:青チームが青色だと思う単語を宣言\n!red [単語]:赤チームが赤色だと思う単語を宣言\n!next_turn:ターンをスキップ\n!logs:これまでのログを表示\n!finish:ゲームを終了")
     
 rmember_list=[]
 bmember_list=[]
@@ -4070,63 +4072,163 @@ async def mvol(ctx, percent: int = None):
     await ctx.send(f"🔊 音量を {percent}% にしました。")
 
 UPLOAD_ALLOWED_HOSTS = {
-    "youtube.com", "www.youtube.com", "m.youtube.com",
-    "music.youtube.com", "youtu.be",
+    "youtube.com", "youtu.be",
+    "soundcloud.com",
+    "bandcamp.com",
+    "nicovideo.jp", "nico.ms",
+} | {
+    h.strip().lower()
+    for h in os.getenv("UPLOAD_EXTRA_HOSTS", "").split(",")
+    if h.strip()
 }
 
-_upload_lock = asyncio.Lock()  # 取り込みは同時に1件だけ
+UNSUPPORTED_URL_MSG = "対応しているサイトのURLを指定してください（YouTube、SoundCloud など）。"
+
+_upload_lock = asyncio.Lock()  # 取得は同時に1件だけ
 
 
-@bot.command(aliases=["mu"])
-async def mupload(ctx, url: str, *, title: str = ""):
-    """YouTubeのURLから音声を登録し、そのままキューに追加する。例: !mupload URL [曲名]"""
+def parse_media_url(raw):
+    """URLを検証する。使えるURLなら整形して返し、使えなければ None"""
 
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.send("先にボイスチャンネルに参加してください。")
-        return
-
-    url = url.strip("<>")
+    url = raw.strip("<>")
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
-    if parsed.scheme not in ("http", "https") or host not in UPLOAD_ALLOWED_HOSTS:
-        await ctx.send("YouTubeのURLを指定してください。")
-        return
+    if parsed.scheme not in ("http", "https"):
+        return None
+
+    if not any(host == d or host.endswith("." + d) for d in UPLOAD_ALLOWED_HOSTS):
+        return None
+
+    return url
+
+
+async def check_can_enqueue(ctx):
+    """VCに参加しているか、キューに空きがあるかを確認する"""
+
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("先にボイスチャンネルに参加してください。")
+        return False
 
     state = get_music_state(ctx.guild.id)
+
     if state.running and len(state.queue) >= MAX_QUEUE:
-        await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}件）。")
-        return
+        await ctx.send(f"キューがいっぱいです（最大{MAX_QUEUE}曲）。")
+        return False
+
+    return True
+
+
+async def fetch_media(ctx, url):
+    """URLから音声を取得する。失敗したら案内を送って None"""
 
     if _upload_lock.locked():
-        await ctx.send("他の取り込みが進行中です。順番に処理します。")
+        await ctx.send("他の取得が進行中です。順番に処理します。")
 
     async with _upload_lock:
         async with ctx.typing():
-            await ctx.send("⏬ 取り込み中です…")
+            await ctx.send("⏬ 取得中です…")
 
             try:
                 data, filename, auto_title = await asyncio.to_thread(fetch_audio, url)
                 data, filename = await asyncio.to_thread(_normalize_safe, data, filename)
-                track = await asyncio.to_thread(
-                    upload_audio,
-                    data,
-                    filename,
-                    (title.strip() or auto_title)[:100],
-                    ctx.author.name,
-                )
+                return data, filename, auto_title
 
             except ValueError as e:
-                msg = str(e)[:300]
-                if "同じ曲名" in msg:
-                    msg += "（`!mupload URL 別の曲名` のように、曲名を指定してください）"
-                await ctx.send(f"取り込みに失敗しました: {_safe(msg)}")
-                return
+                await ctx.send(f"取得に失敗しました: {_safe(str(e)[:300])}")
 
             except Exception:
-                print("取り込みエラー:", traceback.format_exc())
-                await ctx.send("取り込みに失敗しました。")
-                return
+                print("取得エラー:", traceback.format_exc())
+                await ctx.send("取得に失敗しました。")
+
+    return None
+
+
+def add_temp_track(ctx, state, data, filename, name):
+    """保存しない曲（一時ファイルのみ）を作る"""
+
+    fd, path = tempfile.mkstemp(suffix=Path(filename).suffix or ".mp3")
+
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+    track = {
+        "id": "tmp_" + uuid.uuid4().hex[:8],
+        "name": name[:100],
+        "filename": filename,
+        "owner": ctx.author.name,
+        "size": len(data),
+        "uploaded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "temp": True,
+    }
+
+    state.files[track["id"]] = path
+    return track
+
+
+async def play_temp(ctx, data, filename, name, notice=None):
+    """保存せずに、曲を再生する（再生中ならキューに追加）"""
+
+    state = get_music_state(ctx.guild.id)
+    track = add_temp_track(ctx, state, data, filename, name)
+
+    if notice:
+        await ctx.send(notice)
+
+    entry = {"name": track["name"], "tracks": [track], "kind": "track", "loop": False}
+    await play_or_enqueue(ctx, entry)
+
+    release_unused_files(state)  # キューに入らなかった場合の、一時ファイルの後始末
+
+
+@bot.command(name="mupload")
+async def mupload(ctx, url: str, *, title: str = ""):
+    """URLから音声を保存して、キューに追加する（保存上限なら保存せずに再生）。例: !mupload URL [曲名]"""
+
+    if not await check_can_enqueue(ctx):
+        return
+
+    url = parse_media_url(url)
+    if url is None:
+        await ctx.send(UNSUPPORTED_URL_MSG)
+        return
+
+    result = await fetch_media(ctx, url)
+    if result is None:
+        return
+
+    data, filename, auto_title = result
+    name = (title.strip() or auto_title)[:100]
+
+    # 保存上限に達している場合は、保存せずに再生する
+    saved = await asyncio.to_thread(list_audio, ctx.author.name)
+
+    if len(saved) >= MAX_AUDIO_FILES:
+        await play_temp(
+            ctx, data, filename, name,
+            notice=(
+                f"保存上限（{MAX_AUDIO_FILES}曲）に達しているため、保存せずに再生します。"
+                "不要な曲を削除すると、保存できます。"
+            ),
+        )
+        return
+
+    try:
+        track = await asyncio.to_thread(
+            upload_audio, data, filename, name, ctx.author.name
+        )
+
+    except ValueError as e:
+        msg = str(e)
+        if "同じ曲名" in msg:
+            msg += "（`!mupload URL 別の曲名` で曲名を指定するか、保存せずに流すなら `!mp URL`）"
+        await ctx.send(f"保存に失敗しました: {_safe(msg)}")
+        return
+
+    except Exception:
+        print("保存エラー:", traceback.format_exc())
+        await ctx.send("保存に失敗しました。")
+        return
 
     await ctx.send(f"✅ 登録しました: {_safe(track['name'])}")
 
@@ -4311,6 +4413,8 @@ async def minfo(ctx, *, query: str = None):
         f"登録日時: {track['uploaded_at'][:16].replace('T', ' ')}（UTC）",
         f"サイズ: {track['size'] / 1024 / 1024:.1f}MB",
     ]
+    if track.get("temp"):
+        lines.insert(1, "※ 保存されていない、一時再生の曲です")
 
     if fmt.get("duration"):
         lines.append(f"長さ: {_fmt_time(fmt['duration'])}")
