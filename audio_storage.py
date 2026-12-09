@@ -10,15 +10,6 @@ from botocore.config import Config
 import boto3
 from botocore.exceptions import ClientError
 
-s3 = boto3.client(
-    "s3",
-    endpoint_url=R2_ENDPOINT,
-    aws_access_key_id=R2_ACCESS_KEY_ID,
-    aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-    region_name="auto",
-    config=Config(signature_version="s3v4"),
-)
-
 # =========================
 # R2設定
 # =========================
@@ -52,7 +43,8 @@ s3 = boto3.client(
     endpoint_url=R2_ENDPOINT,
     aws_access_key_id=R2_ACCESS_KEY_ID,
     aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-    region_name="auto"
+    region_name="auto",
+    config=Config(signature_version="s3v4"),
 )
 
 BUCKET = R2_BUCKET_NAME
